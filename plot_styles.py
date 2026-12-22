@@ -525,9 +525,22 @@ def plot_ultraviolet_reflectance_am15(x, samples, am15_x, am15_y,
     return gp, gl, wks
 
 
+def _infrared_y_limits(x, samples, x_limits):
+    """只按显示波段内的数据扩展左轴，保留默认 0–100% 和大气透过右轴。"""
+    begin, end = x_limits[:2]
+    low, high = 0, 100
+    for i, wavelength in enumerate(x):
+        if begin <= wavelength <= end:
+            for _, values in samples:
+                low = min(low, values[i])
+                high = max(high, values[i])
+    step = max(20, 5 * math.ceil((high - low) / 40))
+    return 5 * math.floor(low / 5), 5 * math.ceil(high / 5), step
+
+
 def plot_infrared_atmospheric_window(x, samples, atmosphere_x, atmosphere_y,
                                      template=None, style=None,
-                                     xlabel=None):
+                                     xlabel=None, sample_comments=None):
     """用多份样品数据和库内固定大气透过数据绘制双 Y 轴图。
 
     samples 是 [(样品名, y数据), ...]；样品曲线共用 X1，固定透过曲线使用 X2/Y2。
@@ -553,7 +566,8 @@ def plot_infrared_atmospheric_window(x, samples, atmosphere_x, atmosphere_y,
     wks = _new_result_sheet('红外发射+大气窗口透过数据')
     wks.from_list(0, x, lname=xlabel or 'Wavelength', units='μm', axis='X')
     for index, (name, ydata) in enumerate(samples, start=1):
-        wks.from_list(index, ydata, lname=name, units='%', axis='Y')
+        wks.from_list(index, ydata, lname=name, units='%', axis='Y',
+                      comments=sample_comments[index - 1] if sample_comments else '')
     x2_col = len(samples) + 1
     wks.from_list(x2_col, atmosphere_x, lname='X2', units='μm', axis='X')
     wks.from_list(x2_col + 1, atmosphere_y, lname='大气透过', axis='Y')
@@ -591,8 +605,9 @@ def plot_infrared_atmospheric_window(x, samples, atmosphere_x, atmosphere_y,
 
     gl.rescale()
     # 只限定图的显示范围，工作簿保留完整样品和大气透过数据。
-    gl.axis('x').limits = style.get('x_limits', (7, 14, 1))
-    gl.axis('y').limits = (0, 100, 20)
+    x_limits = style.get('x_limits', (7, 14, 1))
+    gl.axis('x').limits = x_limits
+    gl.axis('y').limits = _infrared_y_limits(x, samples, x_limits)
     gl.axis('y2').limits = (0, 1, 0.2)
     # 保留模板的加粗、单位和自定义标题，仅修正原模板中的两处拼写。
     for axis, typo, word in [('x', 'Wavelengh', 'Wavelength'),

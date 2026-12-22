@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
 import plot_data as p
+from plot_styles import _infrared_y_limits
 import launcher
 
 
@@ -90,10 +91,102 @@ class WorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'sample.csv'
             for raw in ('1000,20\n0,30', '1000,\n,30', ',20\n1200,30', '1000,20\n1200,nan',
-                        '1000,101\n1200,30', '波数,透过率\n1000,30'):
+                        '1000,inf\n1200,30', '波数,透过率\n1000,30', '1000,错误\n1200,30'):
                 with self.subTest(raw=raw), self.assertRaises(ValueError):
                     path.write_text(raw, encoding='utf-8')
                     p._read_sample_xy(path)
+
+    def test_infrared_keeps_outliers_and_reports_visible_count(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'raw.CSV'
+            path.write_text('1.00e+003,-3.500e-001\n2.00e+003,1.205E+002\n1.25E+03,0.25\n',
+                            encoding='utf-8')
+            notes = []
+            with self.assertLogs(level='WARNING'):
+                _, x, y, _ = p._read_sample_xy(path, notice=notes.append, x_limits=(7, 14, 1))
+            self.assertEqual((x, y), ([5, 8, 10], [-20.5, 99.75, 100.35]))
+            self.assertEqual(len(notes), 1)
+            self.assertIn('2/3', notes[0])
+            self.assertIn('其中 1 点', notes[0])
+            self.assertIn('120.5%', notes[0])
+            self.assertEqual(_infrared_y_limits(x, [('sample', y)], (7, 14, 1)), (0, 105, 20))
+            self.assertEqual(_infrared_y_limits(x, [('sample', y)], (7, 9, 1)), (0, 100, 20))
+            self.assertEqual(_infrared_y_limits(x, [('sample', y)], (4, 14, 1)), (-25, 105, 20))
+
+    def test_infrared_numeric_notation_and_units(self):
+        examples = [
+            ('1.00D+003,3.50d+001%\n2.0E+003,2.5E+01', 'utf-8'),
+            ('1,00E+003;35,0%\n2,00E+003;25,0%', 'utf-8-sig'),
+            ('１．０×１０³，３５％\n2000，２５', 'utf-8'),
+            ('"1,000.0","35%"\n"2,000","25.0"', 'utf-8'),
+            ('波数\t反射率（%）\n1000\t35.0%\n2000\t25.0', 'utf-16'),
+            ('波数,反射率(0-1)\n1000,0.35\n2000,0.25', 'gbk'),
+            ('波长(μm),反射率(%)\n10,35\n5,25', 'utf-8'),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'spectrum.csv'
+            for raw, encoding in examples:
+                with self.subTest(raw=raw):
+                    path.write_text(raw, encoding=encoding)
+                    _, x, y, _ = p._read_sample_xy(path)
+                    self.assertEqual((x, y), ([5, 10], [75, 65]))
+        self.assertEqual(p._spectral_number('−2.5×10⁻²'), -0.025)
+        self.assertEqual(p._spectral_number('(0.03)'), -0.03)
+        self.assertIsNone(p._spectral_number('4,3,2'))
+
+    def test_infrared_wavelength_wavenumber_and_reading(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'three.csv'
+            path.write_text('10,1000,(0.03)\n8,1250,25\n5,2000,30', encoding='utf-8')
+            with self.assertLogs(level='WARNING'):
+                _, x, y, _ = p._read_sample_xy(path)
+            self.assertEqual((x, y), ([5, 8, 10], [70, 75, 100.03]))
+            path.write_text('波长,波数,发射率\n10,1000,35\n5,2000,40', encoding='utf-8')
+            self.assertEqual(p._read_sample_xy(path)[1:3], ([5, 10], [40, 35]))
+            path.write_text('10,1000,15\n8,1250,25\n5,2100,30', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, '第 3 个数据点'):
+                p._read_sample_xy(path)
+            path.write_text('10,1000,15\n8,1250,\n5,2000,30', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, '第 3 列'):
+                p._read_sample_xy(path)
+
+    def test_solar_headerless_first_row_and_bad_reading(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'solar.csv'
+            path.write_text('250,3.5E1%\n500,43\n2501,', encoding='utf-8')
+            _, x, curves = p._read_sample_curves(path)
+            self.assertEqual((x, curves), ([250, 500], [('solar', [35, 43])]))
+            path.write_text('250,NaN\n500,43', encoding='utf-8')
+            with self.assertRaisesRegex(RuntimeError, '非数值'):
+                p._read_sample_curves(path)
+
+    def test_infrared_excel_temporary_book_is_closed(self):
+        with patch.object(p.op, 'new_sheet') as factory:
+            sheet = factory.return_value
+            sheet.cols = 2
+            sheet.get_label.side_effect = ['波数', '反射率']
+            sheet.to_list.side_effect = [[1000, 2000], ['3.5E1%', '25%']]
+            self.assertEqual(p._read_sample_xy('sample.xlsx')[1:3], ([5, 10], [75, 65]))
+            sheet.get_book.return_value.destroy.assert_called_once()
+
+    def test_worker_returns_notice_and_success_for_outliers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            raw = Path(folder) / 'raw.csv'
+            raw.write_text('1000,101\n2000,25', encoding='utf-8')
+            out = str(Path(folder) / 'result.opju')
+            pipe = MagicMock()
+            with patch.object(launcher, 'configure_logging'), patch.object(p, 'setup'), \
+                 patch.object(p, 'finish'), patch.object(p.op, 'save', return_value=True), \
+                 patch.object(p, 'plot_infrared_atmospheric_window', return_value=(None, None, None)) as plot, \
+                 self.assertLogs(level='WARNING'):
+                p._plot_worker(pipe, dict(paths=[str(raw)], style_name='infrared_atmospheric_window',
+                                          output_path=out))
+            sent = [call.args[0] for call in pipe.send.call_args_list]
+            self.assertEqual(sent[-1], ('success', out))
+            notices = [msg for kind, msg in sent if kind == 'notice']
+            self.assertEqual(len(notices), 1)
+            self.assertEqual(notices, plot.call_args.kwargs['sample_comments'])
+            self.assertEqual(plot.call_args.args[1], [('raw', [75, -1])])
 
     def test_infrared_gui_mixes_raw_and_preconverted_on_same_grid(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -114,6 +207,81 @@ class WorkflowTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, '网格不一致'):
                     p._make_gui_plot([raw, ready], 'infrared_atmospheric_window', out)
                 plot.assert_called_once()
+
+    def test_infrared_grid_includes_00005_um_without_resampling(self):
+        style = p.get_plot_style('infrared_atmospheric_window')
+        with tempfile.TemporaryDirectory() as folder:
+            ref = Path(folder) / 'reference.csv'
+            ref.write_text('Wavelength,Emissivity\n7,70\n10,75\n14,80', encoding='utf-8')
+            other = Path(folder) / 'other.csv'
+            other.write_text('Wavelength,Emissivity\n13.9995,61\n10.0005,62\n7.00042,63', encoding='utf-8')
+            with patch.object(p, '_load_fixed_xy', return_value=([8], [0.3])), \
+                 patch.object(p, 'plot_infrared_atmospheric_window', return_value=(None, None, None)) as plot:
+                p._plot_infrared_samples([ref, other], style, style['template'])
+                self.assertEqual(plot.call_args.args[:2], (
+                    [7, 10, 14], [('reference', [70, 75, 80]), ('other', [63, 62, 61])]))
+                other.write_text('7,60\n10.000501,61\n14,62', encoding='utf-8')
+                with self.assertRaisesRegex(ValueError, r'允许差异 0\.0005 μm.*第 2 点.*0\.000501'):
+                    p._plot_infrared_samples([ref, other], style, style['template'])
+                other.write_text('7,60\n10,61', encoding='utf-8')
+                with self.assertRaisesRegex(ValueError, '3 点.*2 点'):
+                    p._plot_infrared_samples([ref, other], style, style['template'])
+                plot.assert_called_once()
+
+    def test_rounded_scan_finds_precise_grid_preserving_legend_and_row_order(self):
+        style = p.get_plot_style('infrared_atmospheric_window')
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(p, '_load_fixed_xy', return_value=([8], [0.3])), \
+             patch.object(p, 'plot_infrared_atmospheric_window', return_value=(None, None, None)) as plot:
+            coarse, fine = [Path(folder) / f'{name}.csv' for name in ('coarse', 'fine')]
+            fine.write_text('650.1,10\n650.4,20\n650.8,30\n651.1,40', encoding='utf-8')
+            expected_x = [10000 / v for v in (651.1, 650.8, 650.4, 650.1)]
+            for raw in ['650,11\n650,12\n651,13\n651,14', '651,14\n651,13\n650,12\n650,11']:
+                coarse.write_text(raw, encoding='utf-8')
+                for paths in ([coarse, fine], [fine, coarse]):
+                    with self.subTest(raw=raw, first=paths[0].stem):
+                        p._plot_infrared_samples(paths, style, style['template'])
+                        x, samples = plot.call_args.args[:2]
+                        self.assertEqual(x, expected_x)
+                        self.assertEqual([name for name, _ in samples], [f.stem for f in paths])
+                        self.assertEqual(dict(samples)['coarse'], [86, 87, 88, 89])
+                        self.assertEqual(dict(samples)['fine'], [60, 70, 80, 90])
+                        notes = plot.call_args.kwargs['sample_comments']
+                        self.assertIn('逐点吻合', notes[paths.index(coarse)])
+                        self.assertEqual(notes[paths.index(fine)], '')
+
+    def test_one_inconsistent_duplicate_must_not_borrow_an_axis(self):
+        style = p.get_plot_style('infrared_atmospheric_window')
+        with tempfile.TemporaryDirectory() as folder, patch.object(p, 'plot_infrared_atmospheric_window') as plot:
+            coarse, fine = [Path(folder) / f'{name}.csv' for name in ('coarse', 'fine')]
+            fine.write_text('650.1,10\n650.4,20\n650.8,30\n651.1,40', encoding='utf-8')
+            coarse.write_text('650,11\n651,12\n651,13\n651,14', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, r'允许差异 0\.0005 μm'):
+                p._plot_infrared_samples([coarse, fine], style, style['template'])
+            plot.assert_not_called()
+
+    def test_only_rounded_file_keeps_measured_points_and_warns(self):
+        style = p.get_plot_style('infrared_atmospheric_window')
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(p, '_load_fixed_xy', return_value=([8], [0.3])), \
+             patch.object(p, 'plot_infrared_atmospheric_window', return_value=(None, None, None)) as plot:
+            coarse = Path(folder) / 'coarse.csv'
+            coarse.write_text('650,11\n650,12\n651,13\n651,14', encoding='utf-8')
+            notes = []
+            with self.assertLogs(level='WARNING'):
+                p._plot_infrared_samples([coarse], style, style['template'], notice=notes.append)
+            self.assertIn('保留原坐标', notes[0])
+            x, samples = plot.call_args.args[:2]
+            self.assertEqual(x, [10000 / 651] * 2 + [10000 / 650] * 2)
+            self.assertEqual(samples, [('coarse', [86, 87, 88, 89])])
+
+    def test_solar_grid_keeps_original_nm_tolerance(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(p, 'setup'):
+            samples = [('nm', [500.0], [('a', [20])]), ('nm', [500.001], [('b', [30])])]
+            with patch.object(p, '_read_sample_curves', side_effect=samples), \
+                 self.assertRaisesRegex(ValueError, r'0\.0005'):
+                p._make_gui_plot(['a.csv', 'b.csv'], 'ultraviolet_reflectance_am15',
+                                 str(Path(folder) / 'test.opju'))
 
     def test_infrared_cli_uses_conversion_and_keeps_axis_overrides(self):
         with tempfile.TemporaryDirectory() as folder:

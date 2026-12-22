@@ -36,7 +36,11 @@ import logging
 import tempfile
 import multiprocessing
 import json
+import unicodedata
+from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 import originpro as op
 
@@ -63,6 +67,7 @@ from plot_styles import (
 
 # ========================= 数据参数（按需改） =========================
 X_COL = 0                                  # 第几列当 X（从 0 数起，默认第 1 列）
+INFRARED_GRID_TOLERANCE_UM = 0.0005        # 红外样品与参考网格的逐点波长差上限（μm）
 
 # ======================= 文本类解析（一般不用改） =======================
 TEXT_EXTS = {'.csv', '.tsv', '.tab', '.txt', '.dat', '.text'}
@@ -130,6 +135,11 @@ def _remember_output_directory(directory):
 
 def _detect_delimiter(lines):
     """从样本行嗅探分隔符；识别不出就按空白分隔。"""
+    # 使用小数逗号的仪器通常以分号或制表符分列，不能把小数点当成分隔符。
+    sample_lines = lines[:20]
+    for delim in ('\t', ';', '|'):
+        if sum(delim in ln for ln in sample_lines) > len(sample_lines) / 2:
+            return delim
     sample = '\n'.join(lines[:20])
     try:
         return csv.Sniffer().sniff(sample, delimiters=',;\t|').delimiter
@@ -143,10 +153,38 @@ def _detect_delimiter(lines):
     return best if counts[best] > 0 else ' '
 
 
+def _spectral_number(value, *, decimal_comma=False):
+    """解析仪器数值。百分号表示百分数单位，不能因单点很小就自动放大。"""
+    if value is None or isinstance(value, (float, int)):
+        return value
+    s = str(value).strip()
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    s = unicodedata.normalize('NFKC', s).replace('−', '-').strip()
+    s = s.removesuffix('%').strip()
+    if s.startswith('(') and s.endswith(')'):
+        s = '-' + s[1:-1].strip().removesuffix('%').strip()
+    s = re.sub(r'(?<=\d)\s*[×x*]\s*10\s*\^?\s*([+-]?\d+)$', r'e\1', s)
+    s = re.sub(r'(?<=[\d.])\s*[EeDd]\s*([+-]?)\s*(\d+)$', r'e\1\2', s)
+    if ',' in s:
+        if (decimal_comma or re.match(r'^[+-]?0,', s)) and '.' not in s and s.count(',') == 1:
+            s = s.replace(',', '.')
+        elif re.fullmatch(r'[+-]?\d{1,3}(,\d{3})+(\.\d*)?([eE][+-]?\d+)?', s):
+            s = s.replace(',', '')
+        elif s.count(',') == 1 and '.' not in s:
+            s = s.replace(',', '.')
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
 def read_text_file(path, preserve_rows=False, allow_headerless=False):
     """读文本数据，可保留空值所在行，并为无表头的仪器数据保留首行。"""
     raw = None
-    for enc in ('utf-8-sig', 'utf-8', 'gbk'):
+    for enc in ('utf-8-sig', 'utf-16', 'gb18030'):
         try:
             with open(path, 'r', encoding=enc) as f:
                 raw = f.read()
@@ -156,7 +194,7 @@ def read_text_file(path, preserve_rows=False, allow_headerless=False):
     if raw is None:
         raise RuntimeError(f'读不了这个文件（编码不认识）: {path}')
 
-    lines = [ln for ln in raw.splitlines() if ln.strip()]
+    lines = [ln.replace('，', ',').replace('；', ';') for ln in raw.splitlines() if ln.strip()]
     if not lines:
         raise RuntimeError(f'文件是空的: {path}')
 
@@ -164,7 +202,11 @@ def read_text_file(path, preserve_rows=False, allow_headerless=False):
     if delim == ' ':   # ' ' 代表「按任意空白分隔」
         rows = [ln.split() for ln in lines]
     else:
-        rows = [r for r in csv.reader(lines, delimiter=delim) if any(c.strip() for c in r)]
+        rows = [r for r in csv.reader(lines, delimiter=delim, skipinitialspace=True)
+                if any(c.strip() for c in r)]
+    if not rows:
+        raise ValueError(f'文件中没有可用的数据：{path}')
+    decimal_comma = delim in (';', '\t', '|')
 
     # 仪器导出的 TXT 可能先写一行样品说明，再写真正的 X/Y 表头。
     header_index = next(
@@ -173,28 +215,14 @@ def read_text_file(path, preserve_rows=False, allow_headerless=False):
     header = rows[header_index]
     ncol = len(header)
     data_start = header_index + 1
-    if allow_headerless and ncol >= 2:
-        try:
-            float(header[0].strip() or header[1])
-        except ValueError:
-            pass
-        else:
-            header = [''] * ncol
-            data_start = header_index
+    if (allow_headerless and ncol >= 2 and
+            _spectral_number(header[0].strip() or header[1], decimal_comma=decimal_comma) is not None):
+        header = [''] * ncol
+        data_start = header_index
     cols = [[] for _ in range(ncol)]
     for r in rows[data_start:]:
         for j in range(ncol):
-            value = None
-            if j < len(r) and r[j].strip() != '':
-                s = r[j].strip()
-                try:
-                    value = float(s)
-                except ValueError:
-                    if ',' in s:
-                        try:
-                            value = float(s.replace(',', ''))  # 千分位逗号
-                        except ValueError:
-                            pass
+            value = _spectral_number(r[j], decimal_comma=decimal_comma) if j < len(r) else None
             if value is not None or preserve_rows:
                 cols[j].append(value)
     return header, cols
@@ -273,67 +301,126 @@ def ask_style():
         print('无效选项，请输入列表中的编号或名称。')
 
 
-def _read_sample_xy(path, progress=None):
-    """读取红外样品，统一返回波长（μm）、发射率（%）及文件名。"""
-    ext = os.path.splitext(path)[1].lower()
-    if ext in EXCEL_EXTS:
-        wks = op.new_sheet('w')
+def _infrared_columns(path):
+    """保留缺失值的位置，最多取前三列。Excel 导入用的临时工作簿读完即关闭。"""
+    if os.path.splitext(path)[1].lower() not in EXCEL_EXTS:
+        return read_text_file(path, preserve_rows=True, allow_headerless=True)
+    wks = op.new_sheet('w')
+    try:
         wks.from_file(path, keep_DC=False)
-        ncol = wks.cols
-        if ncol < 2:
-            raise RuntimeError(f'样品文件至少需要两列 X、Y 数据: {path}')
-        xdata, ydata = wks.to_list(0), wks.to_list(1)
-        xname, yname = (str(wks.get_label(i, 'L') or '').strip() for i in (0, 1))
-    else:
-        header, cols = read_text_file(path, preserve_rows=True, allow_headerless=True)
-        ncol = len(cols)
-        if ncol < 2:
-            raise RuntimeError(f'样品文件至少需要两列 X、Y 数据: {path}')
-        xdata, ydata = cols[0], cols[1]
-        xname, yname = (value.strip() for value in header[:2])
+        indices = range(min(wks.cols, 3))
+        header = [str(wks.get_label(i, 'L') or '').strip() for i in indices]
+        cols = [[_spectral_number(v) for v in wks.to_list(i)] for i in indices]
+        return header, cols
+    finally:
+        book = wks.get_book()
+        if book:
+            book.destroy()
 
-    if not xdata or not ydata:
-        raise RuntimeError(f'样品文件没有可用的 X、Y 数值: {path}')
-    if len(xdata) != len(ydata):
-        raise RuntimeError(f'样品文件的 X、Y 数据点数量不一致: {path}')
-    # 逐行检查，不能分别删除两列中的空值，否则波长会与其他行的测量值配对。
-    for i, (x, y) in enumerate(zip(xdata, ydata)):
-        try:
-            xdata[i], ydata[i] = float(x), float(y)
-            if not (math.isfinite(xdata[i]) and math.isfinite(ydata[i])):
-                raise ValueError
-        except (TypeError, ValueError):
-            raise ValueError(f'红外样品第 {i + 1} 个数据点缺失或无效：{path}') from None
+
+def _is_wavenumber_label(label):
+    key = ''.join(label.lower().split()).replace('−', '-')
+    return bool(re.search(r'波数|wavenumber|cm\^?-1|cm⁻¹|1/cm', key))
+
+
+@dataclass
+class _ScanAxis:
+    """记录仪器实际导出的坐标类型及扫描方向，用于核对舍入后的波数。"""
+    wavenumber: bool = False
+    monotone: bool = False
+
+
+def _read_sample_xy(path, progress=None, *, notice=None, x_limits=None, scan_axis=None):
+    """读取红外样品，统一返回波长（μm）、发射率（%）及文件名。"""
+    header, cols = _infrared_columns(path)
+    if len(cols) < 2:
+        raise RuntimeError(f'样品文件至少需要两列 X、Y 数据：{path}')
+    if not cols[0]:
+        raise RuntimeError(f'样品文件没有可用的 X、Y 数值：{path}')
+
+    def checked_column(index):
+        values = cols[index]
+        if len(values) != len(cols[0]):
+            raise ValueError(f'红外样品第 {index + 1} 列与第一列的点数不一致：{path}')
+        for i, value in enumerate(values, 1):
+            if value is None or not math.isfinite(value):
+                raise ValueError(f'红外样品第 {i} 个数据点、第 {index + 1} 列缺失或无效：{path}')
+        return values
+
+    first, second = checked_column(0), checked_column(1)
+    xname = header[0].strip()
+    is_wavenumber = _is_wavenumber_label(xname)
+    if xname.lower() in ('', 'x', 'x1'):
+        is_wavenumber = 100 <= max(first) <= 10000
+    if min(first) <= 0:
+        raise ValueError(f'红外波数或波长必须大于 0：{path}')
+
+    # 部分文件在原始波数前插入了波长列。按逐行倒数关系确认，保留精度更高的波长。
+    has_third = len(cols) >= 3 and any(v is not None for v in cols[2])
+    redundant_axis = _is_wavenumber_label(header[1])
+    if not is_wavenumber and not header[1].strip() and max(second) >= 100:
+        matches = sum(abs(x * nu - 10000) <= 0.1 for x, nu in zip(first, second))
+        redundant_axis = matches > 0 and matches * 2 >= len(first)
+    if redundant_axis:
+        if not has_third or is_wavenumber:
+            raise ValueError(f'第二列是波数，需要波长、波数和样品值三列数据：{path}')
+        for i, (x, nu) in enumerate(zip(first, second), 1):
+            if abs(x * nu - 10000) > 0.1:
+                raise ValueError(f'第 {i} 个数据点的波长和波数不对应：{path}')
+        ydata = checked_column(2)
+        yname = header[2].strip()
+    else:
+        ydata, yname = second, header[1].strip()
+
+    if re.search(r'透过率|透射率|吸光度|transmittance|absorbance|^%?T\b', yname, re.I):
+        raise ValueError(f'红外样品值应为反射率或发射率，检测到“{yname}”：{path}')
+    measured_r = bool(re.search(r'反射率|reflectance|reflectivity|^%?R\b', yname, re.I))
+    if is_wavenumber or redundant_axis:
+        measured_r = not re.search(r'发射率|emissiv|emittance', yname, re.I)
+    # 只依据明确的单位标注放大比例值，避免把低反射率误放大 100 倍。
+    if re.search(r'0\s*[-–~～至]\s*1\b|fraction', yname, re.I) and not re.search('[%％]', yname):
+        ydata = [v * 100 for v in ydata]
+        if not all(math.isfinite(v) for v in ydata):
+            raise ValueError(f'比例值换算后超过数值范围：{path}')
 
     sample_name = os.path.splitext(os.path.basename(path))[0]
-    # 有波长表头时尊重原始数据。无单位的双列文件按中红外波数的数量级识别。
-    xkey = ''.join(xname.lower().split()).replace('−', '-')
-    is_wavenumber = bool(re.search(r'波数|wavenumber|cm\^?-1|cm⁻¹|1/cm', xkey))
-    if ncol == 2 and xkey in ('', 'x', 'x1'):
-        is_wavenumber = 100 <= max(xdata) <= 10000
-    if not is_wavenumber:
-        return xname or 'Wavelength', xdata, ydata, sample_name
+    xdata = [10000.0 / x for x in first] if is_wavenumber else first
+    if not all(math.isfinite(x) for x in xdata):
+        raise ValueError(f'波数换算后的波长超出数值范围：{path}')
+    # 仪器可能记录负值或超过 100% 的读数。保留原始测量对应的换算结果，不裁剪。
+    outside = [x for x, y in zip(xdata, ydata) if y < 0 or y > 100]
+    if outside:
+        quantity = '反射率' if measured_r else '发射率'
+        detail = f'{sample_name}：{quantity} {len(outside)}/{len(ydata)} 点超出 0–100%，范围 {min(ydata):.7g}% 至 {max(ydata):.7g}%'
+        if x_limits:
+            lo, hi = x_limits[:2]
+            detail += f'，其中 {sum(lo <= x <= hi for x in outside)} 点在 {lo:g}–{hi:g} μm 内'
+        logging.warning('%s，所有数据点均已保留。', detail)
+        if notice:
+            notice(detail)
 
-    if min(xdata) <= 0:
-        raise ValueError(f'红外波数必须大于 0：{path}')
-    if re.search(r'透过率|透射率|吸光度|transmittance|absorbance|^%?T\b', yname, re.I):
-        raise ValueError(f'红外波数数据的第二列应为反射率（%）或发射率（%）：{path}')
-    is_emissivity = bool(re.search(r'发射率|emissiv|emittance', yname, re.I))
-    if not is_emissivity:
-        if min(ydata) < 0 or max(ydata) > 100:
-            raise ValueError(f'红外反射率（%）应在 0 到 100 之间，请检查第二列：{path}')
-        # 样品在测量波段的透过率可忽略时，发射率（%）= 100 - 反射率（%）。
+    if measured_r:
         ydata = [100.0 - value for value in ydata]
-    # 换算会反转 X 的方向，按波长升序同步排列两列，保留全波段、全精度。
-    pairs = sorted(zip(xdata, ydata), key=lambda pair: -pair[0])
-    wavelengths = [10000.0 / x for x, _ in pairs]
-    emissivities = [y for _, y in pairs]
-    note = '波数已换算为波长' if is_emissivity else '已按透过率为零将波数、反射率换算为波长、发射率'
-    message = f'{sample_name}：{note}（{len(pairs)} 点）'
-    print(message)
-    if progress:
-        progress(message)
-    return 'Wavelength', wavelengths, emissivities, sample_name
+    descending = xdata[0] > xdata[-1]
+    if scan_axis is not None:
+        scan_axis.wavenumber = is_wavenumber
+        scan_axis.monotone = all(a >= b if descending else a <= b
+                                 for a, b in zip(xdata, xdata[1:]))
+    if is_wavenumber or redundant_axis or measured_r:
+        # 先反转整个扫描序列，包括舍入造成的等值段。只做稳定排序会反转段内的采样顺序。
+        if descending:
+            xdata.reverse()
+            ydata.reverse()
+        if any(a > b for a, b in zip(xdata, xdata[1:])):
+            pairs = sorted(zip(xdata, ydata), key=lambda pair: pair[0])
+            xdata, ydata = map(list, zip(*pairs))
+        source = '已核对波长和波数，使用第三列' if redundant_axis else ('波数' if is_wavenumber else '波长')
+        note = '按透过率为零换算发射率' if measured_r else '保留发射率'
+        message = f'{sample_name}：{source}，{note}（{len(xdata)} 点）'
+        print(message)
+        if progress:
+            progress(message)
+    return 'Wavelength' if is_wavenumber or not xname else xname, xdata, ydata, sample_name
 
 
 def _read_sample_curves(path):
@@ -372,7 +459,7 @@ def _read_sample_curves(path):
             if book:
                 book.destroy()
     else:
-        header, columns = read_text_file(path, preserve_rows=True)
+        header, columns = read_text_file(path, preserve_rows=True, allow_headerless=True)
         if len(columns) < 2:
             raise RuntimeError(f'样品文件至少需要两列 X、Y 数据: {path}')
         xdata = columns[0]
@@ -404,7 +491,9 @@ def _read_sample_curves(path):
     curves = []
     for index, (column_label, ydata) in enumerate(y_columns, start=1):
         try:
-            filtered_y = [float(ydata[row]) for row in keep]
+            filtered_y = [_spectral_number(ydata[row]) for row in keep]
+            if any(v is None or not math.isfinite(v) for v in filtered_y):
+                raise ValueError
         except (IndexError, TypeError, ValueError):
             raise RuntimeError(
                 f'样品文件在 {lower}–{upper} nm 内存在缺失或非数值反射率: '
@@ -465,11 +554,12 @@ def _load_fixed_xy(path):
     """读取模板库中的固定双列参考数据 CSV。"""
     if not os.path.isfile(path):
         raise RuntimeError(f'找不到模板固定参考数据文件: {path}')
-    _, cols = read_text_file(path)
+    _, cols = read_text_file(path, preserve_rows=True)
     if len(cols) < 2 or not cols[0] or not cols[1]:
         raise RuntimeError(f'模板固定参考数据需要包含两列有效数值: {path}')
-    n = min(len(cols[0]), len(cols[1]))
-    return cols[0][:n], cols[1][:n]
+    if any(v is None or not math.isfinite(v) for col in cols[:2] for v in col):
+        raise ValueError(f'固定参考数据存在空值或无效值：{path}')
+    return cols[0], cols[1]
 
 
 def _validate_project_output(paths, out):
@@ -506,26 +596,101 @@ def _parse_infrared_x_limits(values):
     return begin, end, step
 
 
-def _plot_infrared_samples(paths, style, template, progress=None, xlabel='', ylabel=''):
-    """界面和命令行共用红外数据换算、波长网格检查和大气窗口模板。"""
+class _InfraredScan(NamedTuple):
+    xname: str
+    x: list
+    y: list
+    name: str
+    axis: _ScanAxis
+    notes: list
+
+
+def _rounded_axis_match(reference, measured, axis):
+    """仅在整段单向扫描逐行符合同一个舍入规则时，才允许复用精细坐标。"""
+    if (not axis.monotone or len(reference) != len(measured)
+            or len(set(reference)) != len(reference)
+            or not 1 < len(set(measured)) < len(measured)):
+        return ''
+    if axis.wavenumber:
+        original = [10000.0 / x for x in measured]
+        precise = [10000.0 / x for x in reference]
+        unit = '波数'
+    else:
+        original, precise, unit = measured, reference, '波长'
+
+    # 微小的相对误差只用于抵消波数与波长两次取倒数时的浮点尾差。
+    for digits in range(2, 10):
+        if all(math.isclose(float(format(v, f'.{digits}g')), raw, rel_tol=1e-12)
+               for v, raw in zip(precise, original)):
+            return f'{unit}保留 {digits} 位有效数字'
+    for places in range(9):
+        if all(math.isclose(round(v, places), raw, rel_tol=1e-12)
+               for v, raw in zip(precise, original)):
+            return f'{unit}保留 {places} 位小数'
+    return ''
+
+
+def _plot_infrared_samples(paths, style, template, progress=None, xlabel='', ylabel='', notice=None):
+    """先选无重复的参考网格，再按添加顺序写入样品。只核对坐标，不插值或平滑样品值。"""
+    if not paths:
+        raise ValueError('请先选择数据文件。')
     if len(paths) > 13:
         raise ValueError('红外模板最多接收 13 个样品文件，以保证每条曲线颜色不重复。')
-    first_xname, xdata, first_y, first_name = _read_sample_xy(paths[0], progress)
-    samples = [(first_name, first_y)]
-    for path in paths[1:]:
-        _, file_x, ydata, name = _read_sample_xy(path, progress)
+    scans = []
+    for path in paths:
+        notes, axis = [], _ScanAxis()
+        xname, file_x, ydata, name = _read_sample_xy(
+            path, progress, notice=notes.append, x_limits=style['x_limits'], scan_axis=axis)
+        if notes and notice:
+            notice(notes[0])
+        scans.append(_InfraredScan(xname, file_x, ydata, name, axis, notes))
+
+    # 优先选不同波长数最多的实测网格。精度相当时，优先选多份样品共同使用的网格。
+    counts = Counter(tuple(scan.x) for scan in scans)
+
+    def grid_quality(scan):
+        return len(set(scan.x)), counts[tuple(scan.x)], scan.axis.wavenumber
+
+    reference = max(scans, key=grid_quality)
+    xdata, ref_name = reference.x, reference.name
+    if len(set(xdata)) < len(xdata):
+        detail = (f'{ref_name}：{len(xdata)} 个点只有 {len(set(xdata))} 个不同波长。'
+                  '缺少完整精度的参考网格，保留原坐标。建议添加同批未舍入的文件。')
+        reference.notes.append(detail)
+        if notice:
+            notice(detail)
+        logging.warning(detail)
+
+    samples, comments = [], []
+    for _, file_x, ydata, name, axis, notes in scans:
+        if len(file_x) != len(xdata):
+            raise ValueError(f'波长网格不一致：{ref_name} 有 {len(xdata)} 点，{name} 有 {len(file_x)} 点。')
         if (file_x[0] > file_x[-1]) != (xdata[0] > xdata[-1]):
-            # 已换算的文件可能按波长降序排列，整行反转后再核对网格。
             file_x.reverse()
             ydata.reverse()
-        if len(file_x) != len(xdata) or any(
-                abs(a - b) > 0.0005 for a, b in zip(file_x, xdata)):
-            raise ValueError(f'样品文件的波长网格不一致（允许差异 0.0005 μm）：{name}')
+        if file_x is not xdata:
+            rule = _rounded_axis_match(xdata, file_x, axis)
+            if rule:
+                detail = (f'{name}：{rule}后与“{ref_name}”逐点吻合，'
+                          '使用该样品的波长列，纵坐标未插值。')
+                notes.append(detail)
+                if progress:
+                    progress(detail)
+                logging.info(detail)
+            else:
+                for i, (a, b) in enumerate(zip(xdata, file_x), 1):
+                    delta = abs(a - b)
+                    if round(delta, 12) > INFRARED_GRID_TOLERANCE_UM:
+                        raise ValueError(f'波长网格不一致，允许差异 {INFRARED_GRID_TOLERANCE_UM:g} μm。'
+                                         f'第 {i} 点相差 {delta:.9g} μm：'
+                                         f'{ref_name} 为 {a:.10g} μm，{name} 为 {b:.10g} μm。'
+                                         '请核对扫描范围、步长和原始精度。')
         samples.append((name, ydata))
+        comments.append('\n'.join(notes))
     atmosphere_x, atmosphere_y = _load_fixed_xy(style['fixed_data'])
     gp, gl, wks = plot_infrared_atmospheric_window(
         xdata, samples, atmosphere_x, atmosphere_y,
-        template=template, style=style, xlabel=xlabel or first_xname,
+        template=template, style=style, xlabel=xlabel or reference.xname, sample_comments=comments,
     )
     if xlabel:
         gl.axis('x').title = xlabel
@@ -535,7 +700,7 @@ def _plot_infrared_samples(paths, style, template, progress=None, xlabel='', yla
 
 
 def _make_gui_plot(paths, style_name, output_path=None,
-                   infrared_x_limits=None, progress=None):
+                   infrared_x_limits=None, progress=None, notice=None):
     """从图形界面选择的文件生成图，并返回项目保存路径。"""
     style = get_plot_style(style_name)
     if style_name == 'infrared_atmospheric_window' and infrared_x_limits is not None:
@@ -580,7 +745,7 @@ def _make_gui_plot(paths, style_name, output_path=None,
             xlabel=xlabel or None,
         )
     elif style_name == 'infrared_atmospheric_window':
-        gp, _gl, _wks = _plot_infrared_samples(paths, style, template, progress)
+        gp, _gl, _wks = _plot_infrared_samples(paths, style, template, progress, notice=notice)
     else:
         if len(paths) != 1:
             raise ValueError('当前绘图模板一次只接收一个数据文件，请重新选择。')
@@ -636,7 +801,8 @@ def _plot_worker(connection, request):
     try:
         configure_logging()
         out = _make_gui_plot(**request,
-                             progress=lambda text: connection.send(('progress', text)))
+                             progress=lambda text: connection.send(('progress', text)),
+                             notice=lambda text: connection.send(('notice', text)))
         connection.send(('success', out))
     except Exception as exc:
         logging.exception('绘图任务失败')
@@ -1061,16 +1227,20 @@ def launch_gui():
 
     def poll_plot():
         process, connection = task['process'], task['connection']
+        # 先判断进程，再收取消息，避免最后一次轮询与进程退出之间漏掉保存结果。
+        running = process.is_alive()
         try:
             while connection.poll():
                 kind, text = connection.recv()
                 if kind == 'progress':
                     status.set(text)
+                elif kind == 'notice':
+                    task['notices'].append(text)
                 else:
                     task['result'] = (kind, text)
         except (EOFError, OSError):
             pass
-        if process.is_alive():
+        if running:
             root.after(100, poll_plot)
             return
         process.join(timeout=0)
@@ -1086,7 +1256,15 @@ def launch_gui():
             messagebox.showerror('绘图失败', f'{text}\n\n如果项目已保存，可直接打开查看；重试请使用新的输出名称。\n故障日志：{log_path}', parent=root)
         else:
             status.set(f'已保存：{text}')
-            messagebox.showinfo('绘图完成', f'项目已保存：\n{text}\n\n可以继续选择文件绘图。', parent=root)
+            if task['notices']:
+                summary = '\n'.join(task['notices'][:4])
+                if len(task['notices']) > 4:
+                    summary += f"\n另有 {len(task['notices']) - 4} 条提示，详见工作簿。"
+                messagebox.showwarning('项目已保存，请核对测量值',
+                                       f'项目已保存：\n{text}\n\n{summary}\n\n'
+                                       '未删除或截断数据。请检查原始读数，详情见工作簿样品列的注释。', parent=root)
+            else:
+                messagebox.showinfo('绘图完成', f'项目已保存：\n{text}\n\n可以继续选择文件绘图。', parent=root)
             if task['open_folder']:
                 try:
                     os.startfile(os.path.dirname(os.path.abspath(text)))
@@ -1162,7 +1340,7 @@ def launch_gui():
             messagebox.showerror('无法启动绘图', str(exc), parent=root)
             return
         sender.close()
-        task.update(process=process, connection=receiver, result=None,
+        task.update(process=process, connection=receiver, result=None, notices=[],
                     open_folder=open_folder.get())
         set_busy(True)
         status.set('正在启动绘图任务……')
