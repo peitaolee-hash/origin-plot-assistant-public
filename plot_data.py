@@ -1,0 +1,1304 @@
+# -*- coding: utf-8 -*-
+"""
+plot_data.py —— 可复用的「数据文件 → Origin 图」入口脚本。
+
+支持格式（按扩展名自动识别）：
+  - 文本类：.csv / .tsv / .tab / .txt / .dat（自动嗅探分隔符；UTF-8 / GBK 自动识别）
+  - Excel 类：.xls / .xlsx / .xlsm（走 Origin 原生导入，无需 pandas / openpyxl）
+
+用法（换数据不改代码，推荐）：
+    python plot_data.py                         # 打开图形界面
+    python plot_data.py "数据文件.csv"
+    python plot_data.py "数据.csv" --style infrared_atmospheric_window
+
+命令行参数：
+    数据文件              数据文件路径；省略或找不到时会交互式询问。
+    --style NAME         绘图样式名称；省略时运行中显示选择菜单。
+    --otp TEMPLATE       可选的 Origin .otp 文件，用它覆盖所选样式的基础图模板。
+    --out PROJECT.opju   项目保存路径（默认：数据文件同目录、同名 .opju）。
+    --xlabel TEXT        覆盖 X 轴标题；默认读取数据表头。
+    --ylabel TEXT        设置 Y 轴标题；默认不设置。
+    --exit               保存后关闭 Origin（默认行为）。
+    --keep-open          保存后保持 Origin 打开，供你继续编辑。
+
+图形界面支持选择模板和文件、绘图并保存 Origin 项目。
+加 --cli 可使用命令行交互；程序不自动导出图片。
+
+数据约定：跳过开头的单列说明行。红外模板还可读取无表头的波数、反射率（%）双列数据。
+"""
+import argparse
+import csv
+import os
+import sys
+import math
+import re
+import logging
+import tempfile
+import multiprocessing
+import json
+from pathlib import Path
+
+import originpro as op
+
+
+def _hook(t, v, tb):
+    try:
+        op.exit()
+    except Exception:
+        logging.exception("Origin 清理失败")
+    sys.__excepthook__(t, v, tb)
+
+
+if op and op.oext:
+    sys.excepthook = _hook
+    # 此处只注册异常退出钩子；点击绘图后由 setup() 启动并显示 Origin。
+
+
+from plot_styles import (
+    setup, plot_sheet, detach, finish,
+    list_plot_styles, get_plot_style, DEFAULT_PLOT_STYLE,
+    plot_infrared_atmospheric_window, plot_ultraviolet_reflectance_am15,
+    plot_fiber_diameter_distribution,
+)
+
+# ========================= 数据参数（按需改） =========================
+X_COL = 0                                  # 第几列当 X（从 0 数起，默认第 1 列）
+
+# ======================= 文本类解析（一般不用改） =======================
+TEXT_EXTS = {'.csv', '.tsv', '.tab', '.txt', '.dat', '.text'}
+EXCEL_EXTS = {'.xls', '.xlsx', '.xlsm'}
+
+
+def _merge_selected_paths(existing, incoming):
+    """按添加顺序累计文件，以规范化路径去重，同名不同目录的文件分别保留。"""
+    result = list(existing)
+    keys = {os.path.normcase(os.path.realpath(path)) for path in existing}
+    for path in incoming:
+        path = os.path.abspath(os.path.expanduser(os.fspath(path)))
+        key = os.path.normcase(os.path.realpath(path))
+        if key not in keys:
+            result.append(path)
+            keys.add(key)
+    return result
+
+
+def _preferences_file():
+    return Path(os.environ.get('LOCALAPPDATA', tempfile.gettempdir())) / 'OriginPlotAssistant' / 'preferences.json'
+
+
+def _read_preferences():
+    try:
+        data = json.loads(_preferences_file().read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, UnicodeError):
+        logging.warning('无法读取保存位置历史，将使用默认设置。')
+        return {}
+
+
+def _load_output_history():
+    values = _read_preferences().get('project_directories', [])
+    if not isinstance(values, list):
+        return []
+    valid = [value for value in values if isinstance(value, str)
+             and value.strip() and os.path.isabs(value)]
+    return _merge_selected_paths([], valid)[:15]
+
+
+def _remember_output_directory(directory):
+    directory = os.path.abspath(os.path.expanduser(directory.strip()))
+    if not os.path.isdir(directory):
+        raise ValueError('保存文件夹不存在，未记录历史。')
+    data = _read_preferences()
+    history = _merge_selected_paths([directory], _load_output_history())[:15]
+    data['project_directories'] = history
+    path = _preferences_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                          suffix='.tmp', delete=False) as handle:
+            temporary = Path(handle.name)
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None and temporary.exists():
+            temporary.unlink()
+    return history
+
+
+def _detect_delimiter(lines):
+    """从样本行嗅探分隔符；识别不出就按空白分隔。"""
+    sample = '\n'.join(lines[:20])
+    try:
+        return csv.Sniffer().sniff(sample, delimiters=',;\t|').delimiter
+    except csv.Error:
+        pass
+    counts = {',': 0, '\t': 0, ';': 0, '|': 0}
+    for ln in lines[:20]:
+        for d in counts:
+            counts[d] += ln.count(d)
+    best = max(counts, key=counts.get)
+    return best if counts[best] > 0 else ' '
+
+
+def read_text_file(path, preserve_rows=False, allow_headerless=False):
+    """读文本数据，可保留空值所在行，并为无表头的仪器数据保留首行。"""
+    raw = None
+    for enc in ('utf-8-sig', 'utf-8', 'gbk'):
+        try:
+            with open(path, 'r', encoding=enc) as f:
+                raw = f.read()
+            break
+        except (UnicodeDecodeError, UnicodeError):
+            continue
+    if raw is None:
+        raise RuntimeError(f'读不了这个文件（编码不认识）: {path}')
+
+    lines = [ln for ln in raw.splitlines() if ln.strip()]
+    if not lines:
+        raise RuntimeError(f'文件是空的: {path}')
+
+    delim = _detect_delimiter(lines)
+    if delim == ' ':   # ' ' 代表「按任意空白分隔」
+        rows = [ln.split() for ln in lines]
+    else:
+        rows = [r for r in csv.reader(lines, delimiter=delim) if any(c.strip() for c in r)]
+
+    # 仪器导出的 TXT 可能先写一行样品说明，再写真正的 X/Y 表头。
+    header_index = next(
+        (index for index, row in enumerate(rows) if len(row) >= 2), 0,
+    )
+    header = rows[header_index]
+    ncol = len(header)
+    data_start = header_index + 1
+    if allow_headerless and ncol >= 2:
+        try:
+            float(header[0].strip() or header[1])
+        except ValueError:
+            pass
+        else:
+            header = [''] * ncol
+            data_start = header_index
+    cols = [[] for _ in range(ncol)]
+    for r in rows[data_start:]:
+        for j in range(ncol):
+            value = None
+            if j < len(r) and r[j].strip() != '':
+                s = r[j].strip()
+                try:
+                    value = float(s)
+                except ValueError:
+                    if ',' in s:
+                        try:
+                            value = float(s.replace(',', ''))  # 千分位逗号
+                        except ValueError:
+                            pass
+            if value is not None or preserve_rows:
+                cols[j].append(value)
+    return header, cols
+
+
+def ask_path():
+    """交互式询问数据文件路径（找不到就反复问，留空退出）。"""
+    path = input('请输入数据文件路径（csv/txt/xls/xlsx，留空退出）: ').strip().strip('"').strip("'")
+    while path and not os.path.isfile(path):
+        print(f'[错误] 找不到文件: {path}')
+        path = input('请输入有效的数据文件路径（留空退出）: ').strip().strip('"').strip("'")
+    return path or None
+
+
+def _append_opju_extension(path):
+    """展开用户目录并确保项目路径以 .opju 结尾。"""
+    path = os.path.expanduser(path.strip())
+    if not path.lower().endswith('.opju'):
+        path += '.opju'
+    return path
+
+
+def _gui_project_output_path(paths, style_name, output_path=''):
+    """返回 GUI 实际使用的项目路径；未手动填写时沿用系统建议路径。"""
+    if output_path and output_path.strip():
+        out = os.path.expanduser(output_path.strip())
+        if not out.lower().endswith('.opju'):
+            out = os.path.splitext(out)[0] + '.opju'
+        return out
+    if not paths:
+        return ''
+    style = get_plot_style(style_name)
+    suffix = style.get('output_suffix')
+    if suffix is None:
+        suffix = (
+            '_红外发射+大气窗口透过'
+            if style.get('multiple_files')
+            else '_plot'
+        )
+    return os.path.splitext(paths[0])[0] + suffix + '.opju'
+
+
+def _prompt_for_unused_project_path(path):
+    """项目路径已存在时，在启动 Origin 前反复询问新路径。"""
+    out = _append_opju_extension(path)
+    while os.path.exists(out):
+        print(f'[提示] 项目保存路径已存在：{out}')
+        replacement = input('请输入新的项目保存路径（留空取消绘图）: ')
+        replacement = replacement.strip().strip('"').strip("'")
+        if not replacement:
+            print('[取消] 未更改保存路径，未开始绘图。')
+            return None
+        out = _append_opju_extension(replacement)
+    return out
+
+
+def ask_style():
+    """列出函数库中的命名样式，交互选择；直接回车使用库中设定的默认样式。"""
+    styles = list_plot_styles()
+    default_name = DEFAULT_PLOT_STYLE
+    print('\n可用绘图模板：')
+    for index, (name, label, description) in enumerate(styles, start=1):
+        default_mark = '（默认）' if name == default_name else ''
+        print(f'  {index}. {label} [{name}]：{description}{default_mark}')
+
+    by_number = {str(i): name for i, (name, _, _) in enumerate(styles, start=1)}
+    by_name = {name: name for name, _, _ in styles}
+    while True:
+        answer = input(f'请选择模板编号或名称（回车默认 {default_name}）: ').strip()
+        if not answer:
+            return default_name
+        if answer in by_number:
+            return by_number[answer]
+        if answer in by_name:
+            return by_name[answer]
+        print('无效选项，请输入列表中的编号或名称。')
+
+
+def _read_sample_xy(path, progress=None):
+    """读取红外样品，统一返回波长（μm）、发射率（%）及文件名。"""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in EXCEL_EXTS:
+        wks = op.new_sheet('w')
+        wks.from_file(path, keep_DC=False)
+        ncol = wks.cols
+        if ncol < 2:
+            raise RuntimeError(f'样品文件至少需要两列 X、Y 数据: {path}')
+        xdata, ydata = wks.to_list(0), wks.to_list(1)
+        xname, yname = (str(wks.get_label(i, 'L') or '').strip() for i in (0, 1))
+    else:
+        header, cols = read_text_file(path, preserve_rows=True, allow_headerless=True)
+        ncol = len(cols)
+        if ncol < 2:
+            raise RuntimeError(f'样品文件至少需要两列 X、Y 数据: {path}')
+        xdata, ydata = cols[0], cols[1]
+        xname, yname = (value.strip() for value in header[:2])
+
+    if not xdata or not ydata:
+        raise RuntimeError(f'样品文件没有可用的 X、Y 数值: {path}')
+    if len(xdata) != len(ydata):
+        raise RuntimeError(f'样品文件的 X、Y 数据点数量不一致: {path}')
+    # 逐行检查，不能分别删除两列中的空值，否则波长会与其他行的测量值配对。
+    for i, (x, y) in enumerate(zip(xdata, ydata)):
+        try:
+            xdata[i], ydata[i] = float(x), float(y)
+            if not (math.isfinite(xdata[i]) and math.isfinite(ydata[i])):
+                raise ValueError
+        except (TypeError, ValueError):
+            raise ValueError(f'红外样品第 {i + 1} 个数据点缺失或无效：{path}') from None
+
+    sample_name = os.path.splitext(os.path.basename(path))[0]
+    # 有波长表头时尊重原始数据。无单位的双列文件按中红外波数的数量级识别。
+    xkey = ''.join(xname.lower().split()).replace('−', '-')
+    is_wavenumber = bool(re.search(r'波数|wavenumber|cm\^?-1|cm⁻¹|1/cm', xkey))
+    if ncol == 2 and xkey in ('', 'x', 'x1'):
+        is_wavenumber = 100 <= max(xdata) <= 10000
+    if not is_wavenumber:
+        return xname or 'Wavelength', xdata, ydata, sample_name
+
+    if min(xdata) <= 0:
+        raise ValueError(f'红外波数必须大于 0：{path}')
+    if re.search(r'透过率|透射率|吸光度|transmittance|absorbance|^%?T\b', yname, re.I):
+        raise ValueError(f'红外波数数据的第二列应为反射率（%）或发射率（%）：{path}')
+    is_emissivity = bool(re.search(r'发射率|emissiv|emittance', yname, re.I))
+    if not is_emissivity:
+        if min(ydata) < 0 or max(ydata) > 100:
+            raise ValueError(f'红外反射率（%）应在 0 到 100 之间，请检查第二列：{path}')
+        # 样品在测量波段的透过率可忽略时，发射率（%）= 100 - 反射率（%）。
+        ydata = [100.0 - value for value in ydata]
+    # 换算会反转 X 的方向，按波长升序同步排列两列，保留全波段、全精度。
+    pairs = sorted(zip(xdata, ydata), key=lambda pair: -pair[0])
+    wavelengths = [10000.0 / x for x, _ in pairs]
+    emissivities = [y for _, y in pairs]
+    note = '波数已换算为波长' if is_emissivity else '已按透过率为零将波数、反射率换算为波长、发射率'
+    message = f'{sample_name}：{note}（{len(pairs)} 点）'
+    print(message)
+    if progress:
+        progress(message)
+    return 'Wavelength', wavelengths, emissivities, sample_name
+
+
+def _read_sample_curves(path):
+    """读取太阳光谱反射样品文件的 X 和全部 Y 曲线，并按模板筛选波长范围。"""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in EXCEL_EXTS:
+        wks = op.new_sheet('w')
+        try:
+            wks.from_file(path, keep_DC=False)
+            if wks.cols < 2:
+                raise RuntimeError(f'样品文件至少需要两列 X、Y 数据: {path}')
+            # 保留空值所在行，先按波长筛选，再读取对应行的反射率。
+            xdata = wks.to_list(0)
+            try:
+                xname = str(wks.get_label(0, 'L')).strip()
+            except Exception:
+                xname = ''
+            y_columns = []
+            for column in range(1, wks.cols):
+                ydata = wks.to_list(column)
+                if not any(value is not None and str(value).strip() for value in ydata):
+                    continue
+                try:
+                    label = (
+                        str(wks.get_label(column, 'C')).strip()
+                        or str(wks.get_label(column, 'L')).strip()
+                    )
+                except Exception:
+                    label = ''
+                y_columns.append((label, ydata))
+        finally:
+            # Excel import creates a temporary Origin workbook. The data is
+            # copied into Python lists above, so close that workbook before
+            # the final consolidated plotting workbook is created.
+            book = wks.get_book()
+            if book:
+                book.destroy()
+    else:
+        header, columns = read_text_file(path, preserve_rows=True)
+        if len(columns) < 2:
+            raise RuntimeError(f'样品文件至少需要两列 X、Y 数据: {path}')
+        xdata = columns[0]
+        xname = header[0].strip() if header else ''
+        y_columns = [
+            (header[index].strip() if index < len(header) else '', values)
+            for index, values in enumerate(columns[1:], start=1)
+            if any(value is not None for value in values)
+        ]
+
+    if not xdata or not y_columns:
+        raise RuntimeError(f'样品文件没有可用的 X、Y 数值: {path}')
+
+    lower, upper = get_plot_style('ultraviolet_reflectance_am15')['sample_x_range']
+    keep = []
+    filtered_x = []
+    for index, value in enumerate(xdata):
+        try:
+            wavelength = float(value)
+        except (TypeError, ValueError):
+            continue
+        if lower <= wavelength <= upper:
+            keep.append(index)
+            filtered_x.append(wavelength)
+    if not keep:
+        raise RuntimeError(f'样品文件在 {lower}–{upper} nm 内没有可用数据: {path}')
+
+    stem = os.path.splitext(os.path.basename(path))[0]
+    curves = []
+    for index, (column_label, ydata) in enumerate(y_columns, start=1):
+        try:
+            filtered_y = [float(ydata[row]) for row in keep]
+        except (IndexError, TypeError, ValueError):
+            raise RuntimeError(
+                f'样品文件在 {lower}–{upper} nm 内存在缺失或非数值反射率: '
+                f'{path}（第 {index + 1} 列）'
+            ) from None
+        if len(y_columns) == 1:
+            name = stem
+        else:
+            name = f'{stem} - {column_label or f"曲线{index}"}'
+        curves.append((name, filtered_y))
+    return xname, filtered_x, curves
+
+
+def _read_fiber_diameters(path):
+    """只读取 Nano Measurer 报告 No./Particle size 数据段，不混入报告摘要和频数表。"""
+    if os.path.splitext(path)[1].lower() not in TEXT_EXTS:
+        raise ValueError(f'纤维直径模板需要 TXT 等文本统计报告: {path}')
+    text = None
+    for encoding in ('utf-8-sig', 'utf-8', 'gb18030'):
+        try:
+            with open(path, encoding=encoding) as handle:
+                text = handle.read()
+            break
+        except UnicodeError:
+            continue
+    if text is None:
+        raise RuntimeError(f'无法识别统计报告的文本编码: {path}')
+    numbers, diameters = [], []
+    in_measurements = False
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        line = line.strip()
+        if not line:
+            continue
+        if not in_measurements:
+            if re.match(r'^no\.?\s', line, re.IGNORECASE) and 'particle size' in line.lower():
+                in_measurements = True
+            continue
+        if line.startswith(('=', '*')):
+            break
+        fields = re.split(r'[\s,;]+', line)
+        try:
+            number = int(fields[0])
+            diameter = float(fields[1])
+        except (IndexError, ValueError):
+            raise ValueError(f'测量数据格式无效: {path}（第 {line_number} 行）') from None
+        if number <= 0 or not math.isfinite(diameter) or diameter <= 0:
+            raise ValueError(f'测量编号和直径必须为正数: {path}（第 {line_number} 行）')
+        numbers.append(number)
+        diameters.append(diameter)
+    if not diameters:
+        raise RuntimeError(f'未找到 No. 和 Particle size/um 表头下的直径数据: {path}')
+    sample_name = os.path.splitext(os.path.basename(path))[0]
+    sample_name = sample_name.replace('纤维直径统计报告', '').strip('-_ ') or sample_name
+    return numbers, diameters, sample_name
+
+
+def _load_fixed_xy(path):
+    """读取模板库中的固定双列参考数据 CSV。"""
+    if not os.path.isfile(path):
+        raise RuntimeError(f'找不到模板固定参考数据文件: {path}')
+    _, cols = read_text_file(path)
+    if len(cols) < 2 or not cols[0] or not cols[1]:
+        raise RuntimeError(f'模板固定参考数据需要包含两列有效数值: {path}')
+    n = min(len(cols[0]), len(cols[1]))
+    return cols[0][:n], cols[1][:n]
+
+
+def _validate_project_output(paths, out):
+    """绘图前检查项目位置，不覆盖已有文件或输入数据。"""
+    targets = [out]
+    inputs = {os.path.normcase(os.path.abspath(path)) for path in paths}
+    for target in targets:
+        if os.path.normcase(os.path.abspath(target)) in inputs:
+            raise ValueError(f'输出路径不能与输入文件相同：{target}')
+        if os.path.exists(target):
+            raise FileExistsError(f'输出文件已存在，请更改项目名称：{target}')
+        folder = os.path.dirname(os.path.abspath(target))
+        if not os.path.isdir(folder):
+            raise ValueError(f'输出文件夹不存在：{folder}')
+        try:
+            with tempfile.TemporaryFile(dir=folder):
+                pass
+        except OSError as exc:
+            raise ValueError(f'输出文件夹不可写：{folder}') from exc
+    return out
+
+
+def _parse_infrared_x_limits(values):
+    try:
+        begin, end, step = map(float, values)
+    except (TypeError, ValueError):
+        raise ValueError('X 轴起点、终点和主刻度间隔必须填写数字。') from None
+    if not all(math.isfinite(value) for value in (begin, end, step)):
+        raise ValueError('X 轴设置必须是有限数字。')
+    if begin >= end:
+        raise ValueError('X 轴终点必须大于起点。')
+    if step <= 0 or step > end - begin:
+        raise ValueError('主刻度间隔必须大于 0，且不能超过 X 轴范围。')
+    return begin, end, step
+
+
+def _plot_infrared_samples(paths, style, template, progress=None, xlabel='', ylabel=''):
+    """界面和命令行共用红外数据换算、波长网格检查和大气窗口模板。"""
+    if len(paths) > 13:
+        raise ValueError('红外模板最多接收 13 个样品文件，以保证每条曲线颜色不重复。')
+    first_xname, xdata, first_y, first_name = _read_sample_xy(paths[0], progress)
+    samples = [(first_name, first_y)]
+    for path in paths[1:]:
+        _, file_x, ydata, name = _read_sample_xy(path, progress)
+        if (file_x[0] > file_x[-1]) != (xdata[0] > xdata[-1]):
+            # 已换算的文件可能按波长降序排列，整行反转后再核对网格。
+            file_x.reverse()
+            ydata.reverse()
+        if len(file_x) != len(xdata) or any(
+                abs(a - b) > 0.0005 for a, b in zip(file_x, xdata)):
+            raise ValueError(f'样品文件的波长网格不一致（允许差异 0.0005 μm）：{name}')
+        samples.append((name, ydata))
+    atmosphere_x, atmosphere_y = _load_fixed_xy(style['fixed_data'])
+    gp, gl, wks = plot_infrared_atmospheric_window(
+        xdata, samples, atmosphere_x, atmosphere_y,
+        template=template, style=style, xlabel=xlabel or first_xname,
+    )
+    if xlabel:
+        gl.axis('x').title = xlabel
+    if ylabel:
+        gl.axis('y').title = ylabel
+    return gp, gl, wks
+
+
+def _make_gui_plot(paths, style_name, output_path=None,
+                   infrared_x_limits=None, progress=None):
+    """从图形界面选择的文件生成图，并返回项目保存路径。"""
+    style = get_plot_style(style_name)
+    if style_name == 'infrared_atmospheric_window' and infrared_x_limits is not None:
+        style['x_limits'] = _parse_infrared_x_limits(infrared_x_limits)
+    template = style['template']
+    if not paths:
+        raise ValueError('请先选择数据文件。')
+    out = _gui_project_output_path(paths, style_name, output_path or '')
+    if os.path.exists(out):
+        raise FileExistsError(f'项目保存路径已存在，请重新选择：{out}')
+
+    _validate_project_output(paths, out)
+    if progress:
+        progress('正在启动 Origin 并绘图……')
+    setup()
+    if style.get('kind') == 'fiber_diameter_distribution':
+        sample_data = [_read_fiber_diameters(path) for path in paths]
+        for numbers, diameters, sample_name in sample_data:
+            gp, _gl, _wks = plot_fiber_diameter_distribution(
+                diameters, sample_name, numbers=numbers, template=template, style=style,
+            )
+    elif style.get('kind') == 'ultraviolet_reflectance_am15':
+        sample_data = [_read_sample_curves(path) for path in paths]
+        xlabel, xdata = sample_data[0][0:2]
+        samples = []
+        for _file_xname, file_x, file_curves in sample_data:
+            first_name = file_curves[0][0]
+            if len(file_x) != len(xdata) or any(
+                    abs(a - b) > 0.0005 for a, b in zip(file_x, xdata)):
+                raise ValueError(
+                    f'样品文件的 X1 网格不一致（允许差异 0.0005）：{first_name}'
+                )
+            samples.extend(file_curves)
+        if len(samples) > 13:
+            raise ValueError(
+                '太阳光谱反射模板最多接收 13 条样品曲线，以保证 Q13 Color4Line 颜色不重复。'
+            )
+        am15_x, am15_y = _load_fixed_xy(style['fixed_data'])
+        gp, _gl, _wks = plot_ultraviolet_reflectance_am15(
+            xdata, samples, am15_x, am15_y,
+            template=template, style=style,
+            xlabel=xlabel or None,
+        )
+    elif style_name == 'infrared_atmospheric_window':
+        gp, _gl, _wks = _plot_infrared_samples(paths, style, template, progress)
+    else:
+        if len(paths) != 1:
+            raise ValueError('当前绘图模板一次只接收一个数据文件，请重新选择。')
+        path = paths[0]
+        ext = os.path.splitext(path)[1].lower()
+        if ext in EXCEL_EXTS:
+            wks = op.new_sheet('w')
+            wks.from_file(path, keep_DC=False)
+            xlabel = ''
+            try:
+                xlabel = str(wks.get_label(X_COL, 'L')).strip()
+            except Exception:
+                pass
+            gp, _gl = plot_sheet(
+                wks, xcol=X_COL, template=template, style=style,
+                xlabel=xlabel or None,
+            )
+        else:
+            header, cols = read_text_file(path)
+            valid = [j for j in range(len(header)) if len(cols[j]) > 0]
+            if not valid:
+                raise RuntimeError('文件里没有可用数字列。')
+            n = min(len(cols[j]) for j in valid)
+            xlabel = header[X_COL].strip() if X_COL < len(header) else 'X'
+            xdata = cols[X_COL][:n] if X_COL in valid else list(range(n))
+            wks = op.new_sheet('w')
+            wks.from_list(0, xdata, lname=xlabel, axis='X')
+            yi = 1
+            for j in valid:
+                if j == X_COL:
+                    continue
+                name = header[j].strip() or f'列{j + 1}'
+                wks.from_list(yi, cols[j][:n], lname=name, axis='Y')
+                yi += 1
+            gp, _gl = plot_sheet(
+                wks, xcol=0, template=template, style=style,
+                xlabel=xlabel,
+            )
+
+    if progress:
+        progress('正在保存 Origin 项目……')
+    if not op.save(out):
+        raise RuntimeError(f'Origin 项目保存失败: {out}')
+    print(f'[OK] 项目已保存: {out}')
+
+    finish()
+    return out
+
+
+def _plot_worker(connection, request):
+    """Origin 只在该进程中运行；窗口主进程不进行阻塞的 COM 调用。"""
+    from launcher import configure_logging
+    try:
+        configure_logging()
+        out = _make_gui_plot(**request,
+                             progress=lambda text: connection.send(('progress', text)))
+        connection.send(('success', out))
+    except Exception as exc:
+        logging.exception('绘图任务失败')
+        try:
+            finish()
+        except Exception:
+            logging.exception('Origin 清理失败')
+        connection.send(('error', str(exc)))
+    finally:
+        connection.close()
+
+
+def launch_gui():
+    """启动 Tk 文件选择界面；后台绘图并保存 Origin 项目。"""
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+
+    from launcher import enable_dpi_awareness, configure_app_identity, set_window_icon
+    enable_dpi_awareness()
+    configure_app_identity()
+    root = tk.Tk()
+    set_window_icon(root)
+    scale = max(1.0, root.winfo_fpixels('1i') / 96.0)
+
+    def dp(value):
+        if isinstance(value, (tuple, list)):
+            return tuple(dp(part) for part in value)
+        return round(value * scale)
+
+    root.title('Origin 绘图助手')
+    root.geometry(f'{dp(920)}x{dp(760)}')
+    root.minsize(dp(820), dp(760))
+    root.configure(background='#eef3f7')
+    font = 'Microsoft YaHei UI'
+    root.option_add('*Font', (font, 10))
+    root.option_add('*TCombobox*Listbox.font', (font, 10))
+    theme = ttk.Style(root)
+    theme.theme_use('clam')
+    theme.configure('.', font=(font, 10), foreground='#243746')
+    theme.configure('TFrame', background='#ffffff')
+    theme.configure('Shell.TFrame', background='#eef3f7')
+    theme.configure('Card.TFrame', background='#ffffff', borderwidth=dp(1),
+                    relief='solid', bordercolor='#dde5ec')
+    theme.configure('TLabel', background='#ffffff', foreground='#243746')
+    theme.configure('Section.TLabel', font=(font, 12, 'bold'), foreground='#173446')
+    theme.configure('Muted.TLabel', foreground='#718393', font=(font, 9))
+    theme.configure('Status.TLabel', background='#eef3f7', foreground='#526879')
+    theme.configure('TEntry', padding=dp(8), fieldbackground='#ffffff',
+                    bordercolor='#d6e0e8', lightcolor='#d6e0e8', darkcolor='#d6e0e8')
+    theme.map('TEntry', bordercolor=[('focus', '#149b87')])
+    theme.configure('TCombobox', padding=dp(8), arrowsize=dp(14), bordercolor='#d6e0e8')
+    theme.map('TCombobox', fieldbackground=[('readonly', '#ffffff'), ('disabled', '#f1f5f8')],
+              selectbackground=[('readonly', '#ffffff')],
+              selectforeground=[('readonly', '#243746')])
+    theme.configure('TScrollbar', arrowsize=dp(14))
+    theme.configure('TButton', padding=dp((12, 8)), background='#f0f5f8',
+                    bordercolor='#dce5ed', borderwidth=dp(1), focusthickness=0)
+    theme.map('TButton', background=[('disabled', '#f0f3f6'), ('active', '#e1ecf2')],
+              foreground=[('disabled', '#9aa9b5')])
+    theme.configure('Primary.TButton', font=(font, 11, 'bold'), padding=dp((20, 12)),
+                    background='#108c7b', foreground='#ffffff', bordercolor='#108c7b')
+    theme.map('Primary.TButton', background=[('disabled', '#bbd6d1'), ('active', '#087768')],
+              foreground=[('disabled', '#f5faf9'), ('!disabled', '#ffffff')],
+              bordercolor=[('disabled', '#bbd6d1'), ('!disabled', '#108c7b')])
+    theme.configure('Run.Horizontal.TProgressbar', background='#108c7b',
+                    troughcolor='#dce7ec', borderwidth=dp(0), thickness=dp(4))
+    ttk.Label(root, text='李老板和他的付费codex的智慧结晶',
+              font=(font, 12, 'bold'), foreground='#526b7c',
+              background='#eef3f7').pack(side='bottom', pady=dp((0, 18)))
+
+    header = tk.Frame(root, background='#142f40', padx=dp(26), pady=dp(20))
+    header.pack(fill='x')
+    mark = tk.Canvas(header, width=dp(46), height=dp(46), background='#142f40',
+                     highlightthickness=dp(0))
+    mark.pack(side='left', padx=dp((0, 14)))
+    mark.create_rectangle(*dp((2, 2, 44, 44)), fill='#1c4855', outline='')
+    mark.create_line(*dp((10, 12, 10, 36, 37, 36)), fill='#83b6bb', width=dp(2))
+    mark.create_line(*dp((12, 30, 19, 21, 26, 26, 36, 12)), fill='#61e0c6', width=dp(3))
+    heading = tk.Frame(header, background='#142f40')
+    heading.pack(side='left')
+    tk.Label(heading, text='Origin 绘图助手', font=(font, 21, 'bold'),
+             background='#142f40', foreground='#ffffff').pack(anchor='w')
+    tk.Label(heading, text='选好模板与数据，让科研绘图更从容。', font=(font, 10),
+             background='#142f40', foreground='#b1c6d3').pack(anchor='w', pady=dp((4, 0)))
+    tk.Label(header, text='本地绘图  /  可编辑项目', font=(font, 9),
+             background='#142f40', foreground='#8edacb').pack(side='right')
+
+    styles = list_plot_styles()
+    label_to_name = {label: name for name, label, _ in styles}
+    name_to_label = {name: label for name, label, _ in styles}
+    selected_style = tk.StringVar(value=name_to_label[DEFAULT_PLOT_STYLE])
+    selected_paths = []
+    open_folder = tk.BooleanVar(value=True)
+    project_path = tk.StringVar()
+    output_history = _load_output_history()
+    recent_directory = next((path for path in output_history if os.path.isdir(path)), '')
+    project_directory = tk.StringVar(value=recent_directory)
+    project_filename = tk.StringVar()
+    template_description = tk.StringVar()
+    file_count = tk.StringVar(value='尚未添加样品')
+    infrared_x_values = [tk.StringVar(value=f'{value:g}') for value in
+                         get_plot_style('infrared_atmospheric_window')['x_limits']]
+    directory_custom = [bool(recent_directory)]
+    filename_custom = [False]
+    updating_output_path = [False]
+
+    def sync_project_path():
+        name = project_filename.get().strip()
+        project_path.set(os.path.join(project_directory.get().strip(), name) if name else '')
+
+    def edit_output_directory(*_args):
+        if not updating_output_path[0]:
+            directory_custom[0] = True
+            sync_project_path()
+
+    def edit_output_filename(*_args):
+        if not updating_output_path[0]:
+            filename_custom[0] = True
+            sync_project_path()
+
+    project_directory.trace_add('write', edit_output_directory)
+    project_filename.trace_add('write', edit_output_filename)
+
+    frame = ttk.Frame(root, padding=dp((24, 18, 24, 14)), style='Shell.TFrame')
+    frame.pack(fill='both', expand=True)
+    top_area = ttk.Frame(frame, style='Shell.TFrame')
+    top_area.pack(fill='both', expand=True, pady=dp((0, 16)))
+    template_card = ttk.Frame(top_area, padding=dp(18), style='Card.TFrame', width=dp(280))
+    template_card.pack(side='left', fill='y', padx=dp((0, 16)))
+    template_card.pack_propagate(False)
+    ttk.Label(template_card, text='01  绘图模板', style='Section.TLabel').pack(anchor='w')
+    ttk.Label(template_card, text='选择适合数据的图形样式', style='Muted.TLabel').pack(
+        anchor='w', pady=dp((5, 16)))
+    style_box = ttk.Combobox(
+        template_card, textvariable=selected_style,
+        values=[label for _, label, _ in styles], state='readonly',
+    )
+    style_box.pack(fill='x')
+    ttk.Label(template_card, textvariable=template_description, wraplength=dp(238),
+              style='Muted.TLabel').pack(fill='x', pady=dp((12, 0)))
+
+    infrared_axis_frame = ttk.Frame(template_card)
+    ttk.Label(infrared_axis_frame, text='X 轴范围（μm）', font=(font, 10, 'bold')).grid(
+        row=0, column=0, columnspan=3, sticky='w', pady=dp((0, 8)))
+    for column, (label, variable) in enumerate(zip(
+            ('起点', '终点', '主刻度'), infrared_x_values)):
+        ttk.Label(infrared_axis_frame, text=label, style='Muted.TLabel').grid(
+            row=1, column=column, sticky='w', pady=dp((0, 5)))
+        ttk.Entry(infrared_axis_frame, textvariable=variable, width=6,
+                  justify='right').grid(row=2, column=column, sticky='ew',
+                                        padx=dp((0, 6 if column < 2 else 0)))
+        infrared_axis_frame.columnconfigure(column, weight=1)
+
+    data_card = ttk.Frame(top_area, padding=dp(18), style='Card.TFrame')
+    data_card.pack(side='left', fill='both', expand=True)
+    data_heading = ttk.Frame(data_card)
+    data_heading.pack(fill='x')
+    ttk.Label(data_heading, text='02  样品数据', style='Section.TLabel').pack(side='left')
+    ttk.Label(data_heading, textvariable=file_count, style='Muted.TLabel').pack(side='right')
+    ttk.Label(data_card, text='可多次添加不同文件夹的数据，重复文件自动忽略', style='Muted.TLabel').pack(
+        anchor='w', pady=dp((5, 12)))
+    list_frame = ttk.Frame(data_card)
+    list_frame.pack(fill='both', expand=True, pady=dp((0, 12)))
+    file_list = tk.Listbox(list_frame, selectmode='extended', height=6,
+                           font=(font, 10), background='#f7f9fc', foreground='#344b5d',
+                           selectbackground='#108c7b', selectforeground='#ffffff',
+                           relief='flat', highlightthickness=dp(1), highlightbackground='#e1e8ef',
+                           borderwidth=dp(8), activestyle='none', exportselection=False)
+    horizontal = ttk.Scrollbar(list_frame, orient='horizontal', command=file_list.xview)
+    horizontal.pack(side='bottom', fill='x')
+    scrollbar = ttk.Scrollbar(list_frame, orient='vertical', command=file_list.yview)
+    file_list.configure(yscrollcommand=scrollbar.set, xscrollcommand=horizontal.set)
+    file_list.pack(side='left', fill='both', expand=True)
+    scrollbar.pack(side='right', fill='y')
+    empty_hint = ttk.Label(list_frame, text='尚未选择数据\n\n点击下方按钮添加样品文件',
+                           justify='center', foreground='#8799a9', background='#f7f9fc')
+    empty_hint.place(relx=0.5, rely=0.42, anchor='center')
+
+    button_row = ttk.Frame(data_card)
+    button_row.pack(fill='x')
+    select_button = ttk.Button(button_row)
+    select_button.pack(side='left')
+
+    output_card = ttk.Frame(frame, padding=dp((18, 14)), style='Card.TFrame')
+    output_card.pack(fill='x')
+    ttk.Label(output_card, text='03  保存项目', style='Section.TLabel').pack(anchor='w')
+    output_row = ttk.Frame(output_card)
+    output_row.pack(fill='x', pady=dp((8, 8)))
+    output_row.columnconfigure(0, weight=1)
+    ttk.Label(output_row, text='保存文件夹 · 支持历史选择', style='Muted.TLabel').grid(
+        row=0, column=0, sticky='w', pady=dp((0, 5)))
+    ttk.Label(output_row, text='项目文件名', style='Muted.TLabel').grid(
+        row=0, column=2, sticky='w', padx=dp((12, 0)), pady=dp((0, 5)))
+    output_entry = ttk.Combobox(output_row, textvariable=project_directory,
+                                values=output_history, state='normal')
+    output_entry.grid(row=1, column=0, sticky='ew')
+    output_browse_button = ttk.Button(output_row, text='浏览…')
+    output_browse_button.grid(row=1, column=1, padx=dp((6, 0)))
+    output_name_entry = ttk.Entry(output_row, textvariable=project_filename, width=24)
+    output_name_entry.grid(row=1, column=2, padx=dp((12, 0)))
+
+    def update_suggested_output():
+        style_name = label_to_name[selected_style.get()]
+        suggested = _gui_project_output_path(selected_paths, style_name)
+        updating_output_path[0] = True
+        if not directory_custom[0]:
+            project_directory.set(os.path.dirname(suggested))
+        if not filename_custom[0]:
+            project_filename.set(os.path.basename(suggested))
+        sync_project_path()
+        updating_output_path[0] = False
+
+    def remember_output_directory(_event=None):
+        directory = os.path.expanduser(project_directory.get().strip())
+        if not directory or not os.path.isdir(directory):
+            return
+        try:
+            history = _remember_output_directory(directory)
+        except (OSError, ValueError):
+            logging.exception('保存位置历史写入失败')
+            status.set('保存位置历史未能记录，本次绘图仍可继续。')
+        else:
+            output_entry.configure(values=history)
+
+    output_entry.bind('<<ComboboxSelected>>', remember_output_directory)
+    output_entry.bind('<FocusOut>', remember_output_directory)
+
+    def choose_output_path():
+        style_name = label_to_name[selected_style.get()]
+        current = project_path.get().strip() or _gui_project_output_path(
+            selected_paths, style_name,
+        )
+        initial_dir = project_directory.get().strip() or os.path.dirname(current) or os.getcwd()
+        initial_file = os.path.basename(current) or 'plot.opju'
+        chosen = filedialog.asksaveasfilename(
+            title='选择 Origin 项目保存位置',
+            initialdir=initial_dir,
+            initialfile=initial_file,
+            defaultextension='.opju',
+            filetypes=[('Origin 项目', '*.opju'), ('所有文件', '*.*')],
+        )
+        if chosen:
+            updating_output_path[0] = True
+            project_directory.set(os.path.dirname(chosen))
+            project_filename.set(os.path.basename(chosen))
+            sync_project_path()
+            updating_output_path[0] = False
+            directory_custom[0] = filename_custom[0] = True
+            remember_output_directory()
+
+    output_browse_button.configure(command=choose_output_path)
+
+    def refresh_files():
+        file_list.delete(0, tk.END)
+        for path in selected_paths:
+            file_list.insert(tk.END, path)
+        file_count.set(f'已选择 {len(selected_paths)} 个文件' if selected_paths else '尚未添加样品')
+        if selected_paths:
+            empty_hint.place_forget()
+        else:
+            empty_hint.place(relx=0.5, rely=0.42, anchor='center')
+
+    def choose_files():
+        style_name = label_to_name[selected_style.get()]
+        style = get_plot_style(style_name)
+        multiple = bool(style.get('multiple_files'))
+        filetypes = [
+            ('数据文件', '*.csv *.tsv *.tab *.txt *.dat *.xls *.xlsx *.xlsm'),
+            ('所有文件', '*.*'),
+        ]
+        if style.get('kind') == 'fiber_diameter_distribution':
+            filetypes = [('纤维直径统计报告', '*.txt'), ('所有文件', '*.*')]
+        if multiple:
+            paths = filedialog.askopenfilenames(
+                title='添加样品文件（可重复添加其他文件夹中的文件）', filetypes=filetypes,
+            )
+            if paths:
+                selected_paths[:] = _merge_selected_paths(selected_paths, paths)
+        else:
+            path = filedialog.askopenfilename(title='选择数据文件', filetypes=filetypes)
+            if path:
+                selected_paths[:] = [path]
+        refresh_files()
+        update_suggested_output()
+
+    def remove_selected():
+        indices = list(file_list.curselection())
+        for index in reversed(indices):
+            del selected_paths[index]
+        refresh_files()
+        update_suggested_output()
+
+    def clear_files():
+        selected_paths.clear()
+        refresh_files()
+        update_suggested_output()
+
+    def update_select_button(_event=None):
+        style_name = label_to_name[selected_style.get()]
+        template_description.set(get_plot_style(style_name)['description'])
+        if style_name == 'infrared_atmospheric_window':
+            infrared_axis_frame.pack(fill='x', pady=dp((16, 0)))
+        else:
+            infrared_axis_frame.pack_forget()
+        if get_plot_style(style_name).get('multiple_files'):
+            select_button.configure(text='添加样品文件')
+        else:
+            select_button.configure(text='选择数据文件（单个）')
+        update_suggested_output()
+
+    select_button.configure(command=choose_files)
+    ttk.Button(button_row, text='移除所选', command=remove_selected).pack(side='left', padx=dp(6))
+    ttk.Button(button_row, text='清空列表', command=clear_files).pack(side='left')
+    style_box.bind('<<ComboboxSelected>>', update_select_button)
+    update_select_button()
+
+    class ToggleSwitch(tk.Canvas):
+        """大尺寸原生绘制开关，支持鼠标、键盘和任务期间禁用。"""
+        def __init__(self, master, variable):
+            self.variable = variable
+            self.switch_width, self.switch_height = dp(88), dp(36)
+            super().__init__(master, width=self.switch_width, height=self.switch_height,
+                             background='#ffffff', borderwidth=0, takefocus=True,
+                             highlightthickness=dp(1), highlightbackground='#ffffff',
+                             highlightcolor='#108c7b', cursor='hand2')
+            self._trace = variable.trace_add('write', self.redraw)
+            self.bind('<Button-1>', self.click)
+            self.bind('<space>', self.click)
+            self.bind('<Return>', self.click)
+            self.redraw()
+
+        def invoke(self):
+            if str(self.cget('state')) != 'disabled':
+                self.variable.set(not self.variable.get())
+
+        def click(self, _event):
+            if str(self.cget('state')) != 'disabled':
+                self.focus_set()
+                self.invoke()
+            return 'break'
+
+        def configure(self, cnf=None, **kwargs):
+            result = super().configure(cnf, **kwargs)
+            if 'state' in kwargs and hasattr(self, '_trace'):
+                super().configure(cursor='arrow' if kwargs['state'] == 'disabled' else 'hand2')
+                self.redraw()
+            return result
+
+        def redraw(self, *_args):
+            self.delete('all')
+            enabled = str(self.cget('state')) != 'disabled'
+            on = self.variable.get()
+            width, height = self.switch_width, self.switch_height
+            track = ('#108c7b' if on else '#dbe4eb') if enabled else '#dce4e9'
+            ink = ('#ffffff' if on else '#536b7c') if enabled else '#899ba8'
+            knob = '#ffffff' if enabled else '#f1f5f8'
+            self.create_oval(0, 0, height, height, fill=track, outline='')
+            self.create_oval(width - height, 0, width, height, fill=track, outline='')
+            self.create_rectangle(height / 2, 0, width - height / 2, height,
+                                  fill=track, outline='')
+            center = width - height / 2 if on else height / 2
+            radius = height / 2 - dp(4)
+            self.create_oval(center - radius, height / 2 - radius,
+                             center + radius, height / 2 + radius,
+                             fill=knob, outline='')
+            self.create_text(dp(27) if on else width - dp(27), height / 2,
+                             text='ON' if on else 'OFF', fill=ink, font=(font, 10, 'bold'))
+
+        def destroy(self):
+            self.variable.trace_remove('write', self._trace)
+            super().destroy()
+
+    folder_row = ttk.Frame(output_card)
+    folder_row.pack(fill='x', pady=dp((2, 5)))
+    folder_switch = ToggleSwitch(folder_row, open_folder)
+    folder_switch.pack(side='left')
+    folder_label = ttk.Label(folder_row, text='完成后打开输出文件夹')
+    folder_label.pack(side='left', padx=dp((10, 0)))
+    folder_label.bind('<Button-1>', lambda _event: folder_switch.invoke())
+
+    ttk.Label(
+        output_card, text='保存为可编辑的 .opju 项目，原始数据完整保留。',
+        style='Muted.TLabel',
+    ).pack(anchor='w', pady=dp((3, 0)))
+
+    action_bar = ttk.Frame(frame, style='Shell.TFrame', padding=dp((0, 16, 0, 0)))
+    action_bar.pack(fill='x')
+    action_row = ttk.Frame(action_bar, style='Shell.TFrame')
+    action_row.pack(fill='x')
+    progress_bar = ttk.Progressbar(action_bar, mode='indeterminate',
+                                    style='Run.Horizontal.TProgressbar')
+
+    task = {'process': None, 'connection': None, 'result': None, 'open_folder': False}
+    disabled_controls = []
+
+    def set_busy(busy):
+        if busy:
+            def disable_children(widget):
+                for child in widget.winfo_children():
+                    if isinstance(child, (ttk.Button, ttk.Entry, ttk.Combobox,
+                                          ToggleSwitch, tk.Listbox)):
+                        disabled_controls.append((child, child.cget('state')))
+                        child.configure(state='disabled')
+                    disable_children(child)
+            disable_children(frame)
+            progress_bar.pack(side='bottom', fill='x', pady=dp((12, 0)))
+            progress_bar.start(12)
+        else:
+            progress_bar.stop()
+            progress_bar.pack_forget()
+            for widget, state in disabled_controls:
+                widget.configure(state=state)
+            disabled_controls.clear()
+
+    def close_window():
+        if task['process'] is not None:
+            messagebox.showinfo('绘图进行中', '请等待绘图和保存完成后关闭窗口；可以先最小化。', parent=root)
+        else:
+            root.destroy()
+
+    root.protocol('WM_DELETE_WINDOW', close_window)
+
+    def poll_plot():
+        process, connection = task['process'], task['connection']
+        try:
+            while connection.poll():
+                kind, text = connection.recv()
+                if kind == 'progress':
+                    status.set(text)
+                else:
+                    task['result'] = (kind, text)
+        except (EOFError, OSError):
+            pass
+        if process.is_alive():
+            root.after(100, poll_plot)
+            return
+        process.join(timeout=0)
+        result = task['result'] or ('error', f'绘图进程意外退出（退出码 {process.exitcode}）。')
+        connection.close()
+        process.close()
+        task['process'] = task['connection'] = None
+        set_busy(False)
+        kind, text = result
+        if kind == 'error':
+            status.set('绘图未完成。')
+            log_path = Path(os.environ.get('LOCALAPPDATA', tempfile.gettempdir())) / 'OriginPlotAssistant' / 'assistant.log'
+            messagebox.showerror('绘图失败', f'{text}\n\n如果项目已保存，可直接打开查看；重试请使用新的输出名称。\n故障日志：{log_path}', parent=root)
+        else:
+            status.set(f'已保存：{text}')
+            messagebox.showinfo('绘图完成', f'项目已保存：\n{text}\n\n可以继续选择文件绘图。', parent=root)
+            if task['open_folder']:
+                try:
+                    os.startfile(os.path.dirname(os.path.abspath(text)))
+                except OSError:
+                    messagebox.showwarning('无法打开文件夹', f'请手动打开：{os.path.dirname(text)}', parent=root)
+
+    def create_and_save():
+        if task['process'] is not None:
+            return
+        if not selected_paths:
+            messagebox.showwarning('尚未选择文件', '请先选择样品数据文件。', parent=root)
+            return
+        style_name = label_to_name[selected_style.get()]
+        infrared_x_limits = None
+        if style_name == 'infrared_atmospheric_window':
+            try:
+                infrared_x_limits = _parse_infrared_x_limits(
+                    [value.get() for value in infrared_x_values])
+            except ValueError as exc:
+                messagebox.showwarning('X 轴范围不合适', str(exc), parent=root)
+                return
+        if not get_plot_style(style_name).get('multiple_files') and len(selected_paths) != 1:
+            messagebox.showwarning(
+                '文件数量不合适', '当前模板一次只接收一个文件，请重新选择。', parent=root,
+            )
+            return
+
+        name = project_filename.get().strip()
+        if not project_directory.get().strip() or not name:
+            messagebox.showwarning('保存位置不完整', '请填写保存文件夹和项目文件名。', parent=root)
+            return
+        if '/' in name or '\\' in name or name in ('.', '..'):
+            messagebox.showwarning('项目文件名不合适', '项目文件名中不能包含文件夹路径。', parent=root)
+            return
+        out = _gui_project_output_path(
+            selected_paths, style_name, project_path.get(),
+        )
+        if os.path.exists(out):
+            updating_output_path[0] = True
+            project_filename.set(os.path.basename(out))
+            sync_project_path()
+            updating_output_path[0] = False
+            status.set('保存路径已存在，请修改路径后再绘图。')
+            messagebox.showwarning(
+                '项目保存路径已存在',
+                f'以下路径已经有文件，请修改保存路径后重试：\n{out}',
+                parent=root,
+            )
+            output_name_entry.focus_set()
+            output_name_entry.selection_range(0, tk.END)
+            return
+
+        try:
+            _validate_project_output(selected_paths, out)
+        except (OSError, ValueError) as exc:
+            messagebox.showwarning('输出位置不合适', str(exc), parent=root)
+            return
+        if directory_custom[0]:
+            remember_output_directory()
+        context = multiprocessing.get_context('spawn')
+        receiver, sender = context.Pipe(duplex=False)
+        request = dict(paths=list(selected_paths), style_name=style_name,
+                       output_path=out,
+                       infrared_x_limits=infrared_x_limits)
+        process = context.Process(target=_plot_worker, args=(sender, request))
+        try:
+            process.start()
+        except Exception as exc:
+            receiver.close()
+            sender.close()
+            process.close()
+            logging.exception('绘图进程启动失败')
+            messagebox.showerror('无法启动绘图', str(exc), parent=root)
+            return
+        sender.close()
+        task.update(process=process, connection=receiver, result=None,
+                    open_folder=open_folder.get())
+        set_busy(True)
+        status.set('正在启动绘图任务……')
+        root.after(100, poll_plot)
+
+    create_button = ttk.Button(
+        action_row, text='绘图并保存 Origin 项目', command=create_and_save,
+        style='Primary.TButton',
+    )
+    create_button.pack(side='right')
+    status = tk.StringVar(value='请选择绘图模板和数据文件。')
+    ttk.Label(action_row, textvariable=status, wraplength=dp(470),
+              style='Status.TLabel').pack(side='left', padx=dp((0, 12)))
+    root.mainloop()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='数据文件 → Origin 图（csv/txt/xls/xlsx）')
+    parser.add_argument('data_file', nargs='?', default='', help='数据文件路径（省略则交互式询问）')
+    style_names = [name for name, _, _ in list_plot_styles()]
+    parser.add_argument('--style', choices=style_names, default='',
+                        help='绘图样式名称；省略时运行中显示选择菜单')
+    parser.add_argument('--otp', default='', help='可选的 Origin .otp 文件，覆盖样式的基础图模板')
+    parser.add_argument('--out', default='', help='.opju 项目保存路径（默认与数据文件同名同目录）')
+    parser.add_argument('--xlabel', default='', help='X 轴标题（默认读取数据表头）')
+    parser.add_argument('--ylabel', default='', help='Y 轴标题（默认不设置）')
+    lifecycle = parser.add_mutually_exclusive_group()
+    lifecycle.add_argument('--exit', action='store_true', help='保存后关闭 Origin（默认行为）')
+    lifecycle.add_argument('--keep-open', action='store_true', help='保存后保持 Origin 打开，供继续编辑')
+    parser.add_argument('--gui', action='store_true', help='打开图形界面')
+    parser.add_argument('--cli', action='store_true', help='使用命令行交互模式')
+    input_args = sys.argv[1:] if argv is None else list(argv)
+    args = parser.parse_args(input_args)
+
+    if args.gui or (not input_args and not args.cli):
+        launch_gui()
+        return
+
+    path = args.data_file
+    if path and not os.path.isfile(path):
+        print(f'[错误] 找不到文件: {path}，请重新输入。')
+        path = ask_path()
+    elif not path:
+        path = ask_path()
+    if not path:
+        print('[取消] 未提供数据文件，退出。')
+        return
+
+    style_name = args.style or ask_style()
+    style = get_plot_style(style_name)
+    template = style['template']
+    if args.otp:
+        if not os.path.isfile(args.otp):
+            print(f'[错误] 找不到 .otp 模板: {args.otp}')
+            return
+        template = args.otp
+    out = args.out or (os.path.splitext(path)[0] + '.opju')
+    out = _prompt_for_unused_project_path(out)
+    if out is None:
+        return
+
+    setup()
+    print(f'[信息] 读取数据: {path}')
+    print(f'[信息] 使用绘图模板: {style["label"]} ({style_name})')
+    ext = os.path.splitext(path)[1].lower()
+
+    if style.get('kind') == 'fiber_diameter_distribution':
+        numbers, diameters, sample_name = _read_fiber_diameters(path)
+        gp, gl, _wks = plot_fiber_diameter_distribution(
+            diameters, sample_name, numbers=numbers, template=template, style=style,
+        )
+    elif style.get('kind') == 'ultraviolet_reflectance_am15':
+        xlabel, xdata, samples = _read_sample_curves(path)
+        if args.xlabel.strip():
+            xlabel = args.xlabel.strip()
+        am15_x, am15_y = _load_fixed_xy(style['fixed_data'])
+        gp, gl, _wks = plot_ultraviolet_reflectance_am15(
+            xdata, samples, am15_x, am15_y,
+            template=template, style=style, xlabel=xlabel or None,
+        )
+    elif style_name == 'infrared_atmospheric_window':
+        gp, gl, _wks = _plot_infrared_samples(
+            [path], style, template, xlabel=args.xlabel.strip(), ylabel=args.ylabel.strip(),
+        )
+    elif ext in EXCEL_EXTS:
+        # Excel：走 Origin 原生导入（无需 pandas / openpyxl）
+        wks = op.new_sheet('w')
+        wks.from_file(path, keep_DC=False)
+        xlabel = args.xlabel.strip()
+        if not xlabel:
+            try:
+                xlabel = str(wks.get_label(X_COL, 'L')).strip() or None
+            except Exception:
+                xlabel = None
+        gp, gl = plot_sheet(
+            wks, xcol=X_COL, template=template, style=style,
+            xlabel=xlabel, ylabel=args.ylabel.strip() or None,
+        )
+    else:
+        # 文本类：Python 解析（含 GBK + 分隔符嗅探）
+        header, cols = read_text_file(path)
+        valid = [j for j in range(len(header)) if len(cols[j]) > 0]
+        if not valid:
+            print('[错误] 文件里没有可用数字列')
+            return
+        n = min(len(cols[j]) for j in valid)
+        xlabel = args.xlabel.strip() or (header[X_COL].strip() if X_COL < len(header) else 'X')
+        xdata = cols[X_COL][:n] if X_COL in valid else list(range(n))
+
+        wks = op.new_sheet('w')
+        wks.from_list(0, xdata, lname=xlabel, axis='X')
+        yi = 1
+        for j in valid:
+            if j == X_COL:
+                continue
+            name = header[j].strip() or f'列{j + 1}'
+            wks.from_list(yi, cols[j][:n], lname=name, axis='Y')
+            yi += 1
+        gp, gl = plot_sheet(
+            wks, xcol=0, template=template, style=style,
+            xlabel=xlabel, ylabel=args.ylabel.strip() or None,
+        )
+
+    # 保存可继续编辑的 Origin 项目。
+    if not op.save(out):
+        raise RuntimeError(f'Origin 项目保存失败：{out}')
+    print(f'[OK] 项目已保存: {out}')
+
+    if args.keep_open:
+        detach()   # 保持 Origin 打开，供继续编辑
+        print('[完成] 项目已保存，Origin 保持打开。')
+    else:
+        finish()
+        print('[完成] 项目已保存，Origin 已关闭。')
+
+
+if __name__ == '__main__':
+    multiprocessing.freeze_support()
+    main()

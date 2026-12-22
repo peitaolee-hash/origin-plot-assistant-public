@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+.build-venv/
+build/
+dist/
+*.opju
+*.opj
+*.log
+*.lnk
+Thumbs.db
