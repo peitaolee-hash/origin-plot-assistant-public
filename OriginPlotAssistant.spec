@@ -2,7 +2,7 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_all
 
 root = Path(SPECPATH)
-resources = ['infrared_atmospheric_window.otp',
+resources = ['VERSION', 'infrared_atmospheric_window.otp',
              'infrared_atmospheric_transmittance.csv',
              'ultraviolet_reflectance_am15.otpu', 'ultraviolet_am15_reference.csv']
 datas = [(str(root / name), '.') for name in resources]

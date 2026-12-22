@@ -820,6 +820,7 @@ def launch_gui():
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
+    import launcher as updater
     from launcher import enable_dpi_awareness, configure_app_identity, set_window_icon
     enable_dpi_awareness()
     configure_app_identity()
@@ -887,8 +888,14 @@ def launch_gui():
              background='#142f40', foreground='#ffffff').pack(anchor='w')
     tk.Label(heading, text='选好模板与数据，让科研绘图更从容。', font=(font, 10),
              background='#142f40', foreground='#b1c6d3').pack(anchor='w', pady=dp((4, 0)))
-    tk.Label(header, text='本地绘图  /  可编辑项目', font=(font, 9),
-             background='#142f40', foreground='#8edacb').pack(side='right')
+    theme.configure('Update.TButton', font=(font, 10), padding=dp((13, 7)),
+                    background='#20485a', foreground='#e1f8f3', bordercolor='#38707a')
+    theme.map('Update.TButton', background=[('disabled', '#1c3c4c'), ('active', '#296374')],
+              foreground=[('disabled', '#94adb6'), ('!disabled', '#e1f8f3')])
+    update_button = ttk.Button(header, text='检查更新', style='Update.TButton')
+    update_button.pack(side='right')
+    tk.Label(header, text=f'v{updater.VERSION}', font=(font, 10),
+             background='#142f40', foreground='#8edacb').pack(side='right', padx=dp(12))
 
     styles = list_plot_styles()
     label_to_name = {label: name for name, label, _ in styles}
@@ -1199,6 +1206,7 @@ def launch_gui():
     disabled_controls = []
 
     def set_busy(busy):
+        update_button.configure(state='disabled' if busy else 'normal')
         if busy:
             def disable_children(widget):
                 for child in widget.winfo_children():
@@ -1218,12 +1226,138 @@ def launch_gui():
             disabled_controls.clear()
 
     def close_window():
-        if task['process'] is not None:
+        if task.get('updating'):
+            messagebox.showinfo('更新进行中', '请等待本次检查或下载结束后关闭窗口。', parent=root)
+        elif task['process'] is not None:
             messagebox.showinfo('绘图进行中', '请等待绘图和保存完成后关闭窗口；可以先最小化。', parent=root)
         else:
             root.destroy()
 
     root.protocol('WM_DELETE_WINDOW', close_window)
+
+    def ask_release_page(message):
+        if messagebox.askyesno('检查更新', message + '\n\n是否打开 GitHub 发布页？', parent=root):
+            try:
+                os.startfile(updater.RELEASES + '/latest')
+            except OSError:
+                messagebox.showinfo('发布页', updater.RELEASES + '/latest', parent=root)
+
+    def check_updates():
+        import queue
+        import threading
+        from concurrent.futures import CancelledError
+        from urllib.error import HTTPError, URLError
+        if task['process'] is not None or task.get('updating'):
+            return
+        messages = queue.Queue()
+        cancelled = threading.Event()
+        installing = threading.Event()
+        previous_status = status.get()
+        task['updating'] = True
+        set_busy(True)
+        status.set('正在从 GitHub 检查正式版……')
+
+        def cancel():
+            if not installing.is_set():
+                cancelled.set()
+                update_button.configure(state='disabled')
+                status.set('正在取消……')
+
+        def report(text):
+            if cancelled.is_set():
+                raise CancelledError
+            messages.put(('progress', text))
+
+        def before_install():
+            installing.set()
+            report('校验完成，正在准备安装……')
+
+        def worker(release):
+            try:
+                if release is None:
+                    messages.put(('release', updater.latest_release()))
+                else:
+                    stage = updater.prepare_update(release, report, before_install)
+                    messages.put(('ready', stage))
+            except CancelledError:
+                messages.put(('cancelled', None))
+            except Exception as exc:
+                logging.exception('检查或下载更新失败')
+                if isinstance(exc, updater.UpdateError):
+                    reason = str(exc)
+                elif isinstance(exc, HTTPError):
+                    reason = f'GitHub 暂时无法提供更新（HTTP {exc.code}），请稍后重试。'
+                elif isinstance(exc, (URLError, TimeoutError, ConnectionError)):
+                    reason = '无法连接 GitHub，请检查网络后重试。'
+                elif isinstance(exc, PermissionError):
+                    reason = '无法写入程序文件夹。请将助手解压到有写入权限的位置。'
+                else:
+                    reason = '暂时无法完成更新，请检查网络、磁盘空间或故障日志。'
+                messages.put(('error', reason))
+
+        def run(release=None):
+            update_button.configure(text='取消下载' if release else '取消检查',
+                                    command=cancel, state='normal')
+            threading.Thread(target=worker, args=(release,), daemon=True).start()
+            root.after(100, poll)
+
+        def poll():
+            while True:
+                try:
+                    kind, value = messages.get_nowait()
+                except queue.Empty:
+                    root.after(100, poll)
+                    return
+                if kind != 'progress':
+                    break
+                if not cancelled.is_set():
+                    status.set(value)
+                if installing.is_set():
+                    update_button.configure(state='disabled', text='准备安装')
+            update_button.configure(command=check_updates, text='检查更新', state='disabled')
+            if cancelled.is_set() and kind != 'ready':
+                pass
+            elif kind == 'ready':
+                try:
+                    (value / 'go').touch()
+                except OSError:
+                    logging.exception('更新交接失败')
+                    ask_release_page('无法启动安装，当前版本未更改。')
+                else:
+                    root.destroy()
+                    return
+            elif kind == 'error':
+                ask_release_page(value)
+            elif updater.version_key(value.version) <= updater.version_key(updater.VERSION):
+                messagebox.showinfo('检查更新', f'当前版本 v{updater.VERSION}\n'
+                                    f'GitHub 正式版 v{value.version}\n\n无需更新。', parent=root)
+            elif not getattr(sys, 'frozen', False):
+                ask_release_page(f'发现新版 v{value.version}。源码运行时请手动更新。')
+            elif messagebox.askyesno(
+                    '发现新版本', f'当前版本 v{updater.VERSION}  →  新版 v{value.version}\n'
+                    f'下载大小约 {value.size / 1024**2:.1f} MB。\n\n'
+                    '校验通过后将自动重启助手，当前未保存的文件选择会清空。'
+                    '已保存的项目和原始数据会保留。\n\n现在下载并重启吗？',
+                    default='no', parent=root):
+                status.set('正在连接 GitHub 下载程序包……')
+                run(value)
+                return
+            task['updating'] = False
+            set_busy(False)
+            status.set(previous_status)
+
+        run()
+
+    update_button.configure(command=check_updates)
+
+    def show_update_result():
+        result = updater.confirm_startup()
+        if result == 'updated':
+            status.set(f'已成功更新至 v{updater.VERSION}。')
+        elif result == 'rollback':
+            messagebox.showwarning('更新未完成', '已恢复原版本。请关闭其他助手窗口后重试。', parent=root)
+
+    root.after_idle(show_update_result)
 
     def poll_plot():
         process, connection = task['process'], task['connection']

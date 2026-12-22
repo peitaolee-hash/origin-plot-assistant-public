@@ -340,5 +340,141 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(sum('缺少绘图资源' in e for e in errors), len(launcher.RESOURCES))
 
 
+class ClientUpdateTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.app = Path(temp.name).resolve()
+        self.stage = self.app / '.opa-update-abcdefgh'
+        self.incoming = self.stage / 'new'
+        self.incoming.mkdir(parents=True)
+
+    def test_compare_numeric_versions_and_prevent_downgrade(self):
+        self.assertGreater(launcher.version_key('1.10.0'), launcher.version_key('1.9.9'))
+        for invalid in ['1.3.0-rc1', 'main', 'v1.2.0', '../1.2.0', None]:
+            with self.assertRaises(launcher.UpdateError):
+                launcher.version_key(invalid)
+        with patch.object(launcher.sys, 'frozen', True, create=True):
+            for version in ['0.9.1', launcher.VERSION]:
+                with self.assertRaises(launcher.UpdateError):
+                    launcher.prepare_update(launcher.Release(version, 1, 'a' * 64), print, lambda: None)
+
+    def test_check_only_stable_windows_asset_with_digest(self):
+        import io
+        import json
+        asset = dict(name=launcher.PACKAGE, state='uploaded', size=1234, digest='sha256:' + 'a' * 64)
+        meta = dict(tag_name='v1.10.0', assets=[dict(name='source.zip'), asset])
+
+        def get():
+            with patch.object(launcher, '_github', return_value=io.BytesIO(json.dumps(meta).encode())):
+                return launcher.latest_release()
+        self.assertEqual(get(), launcher.Release('1.10.0', 1234, 'a' * 64))
+        for field in ['draft', 'prerelease']:
+            meta[field] = True
+            with self.assertRaises(launcher.UpdateError):
+                get()
+            meta[field] = False
+        for key, value in [('name', 'other.zip'), ('size', 0), ('size', launcher.MAX_DOWNLOAD + 1),
+                           ('digest', None), ('digest', 'sha256:123')]:
+            with patch.dict(asset, {key: value}), self.assertRaises(launcher.UpdateError):
+                get()
+
+    def test_redirects_restricted_to_github_https(self):
+        redirect = launcher._GitHubRedirect()
+        for bad in ['https://example.org/file', 'http://github.com/file', 'https://github.com@other.org']:
+            with self.assertRaises(launcher.UpdateError):
+                redirect.redirect_request(None, None, 302, '', {}, bad)
+
+    def test_verify_download_and_reject_changed_or_incomplete_zip(self):
+        import hashlib
+        import io
+        data = b'sample'
+        release = launcher.Release('1.10.0', len(data), hashlib.sha256(data).hexdigest())
+        for i, payload in enumerate([data, b'sampl', b'samplX', data + b'!']):
+            path = self.app / str(i)
+            with patch.object(launcher, '_github', return_value=io.BytesIO(payload)) as github:
+                if i:
+                    with self.assertRaises(launcher.UpdateError):
+                        launcher._download(release, path, lambda text: None)
+                else:
+                    launcher._download(release, path, lambda text: None)
+                    self.assertEqual(path.read_bytes(), data)
+                    github.assert_called_once_with(launcher.RELEASES + '/download/v1.10.0/' + launcher.PACKAGE)
+
+    def archive(self, *extra):
+        import zipfile
+        archive = self.app / 'package.zip'
+        with zipfile.ZipFile(archive, 'w') as z:
+            z.writestr('VERSION', '1.10.0\n')
+            z.writestr('_internal/VERSION', '1.10.0\n')
+            z.writestr(launcher.EXE, 'new')
+            for name in ('python313.dll', *launcher.RESOURCES):
+                z.writestr('_internal/' + name, 'content')
+            for name in extra:
+                z.writestr(name, 'extra')
+        return archive
+
+    def test_reject_malformed_paths_and_mismatched_versions(self):
+        for extra in ('_internal/../../other', '_internal\\..\\other', '_internal/a:b',
+                      'user.opju', '_internal/CON.txt', '_internal/version', '/absolute'):
+            with self.assertRaises(launcher.UpdateError, msg=extra):
+                launcher._unpack(self.archive(extra), self.incoming, '1.10.0', lambda text: None)
+        self.assertFalse((self.stage / 'other').exists())
+        with self.assertRaises(launcher.UpdateError):
+            launcher._unpack(self.archive(), self.incoming, '2.0.0', lambda text: None)
+
+    def test_successful_install_keeps_user_files(self):
+        launcher._unpack(self.archive('examples/test.csv'), self.incoming, '1.10.0', lambda text: None)
+        (self.app / launcher.EXE).write_text('old')
+        (self.app / 'examples').mkdir()
+        (self.app / '_internal').mkdir()
+        (self.app / '_internal' / 'extra.csv').write_text('untouched')
+        for name in ('result.opju', 'sample.CSV', 'examples/test.csv'):
+            (self.app / name).write_text('my data')
+        launcher._replace_application(self.app, self.stage, lambda: None)
+        self.assertEqual((self.app / launcher.EXE).read_text(), 'new')
+        self.assertEqual((self.stage / 'previous' / launcher.EXE).read_text(), 'old')
+        self.assertEqual((self.app / '_internal' / 'extra.csv').read_text(), 'untouched')
+        for name in ('result.opju', 'sample.CSV', 'examples/test.csv'):
+            self.assertEqual((self.app / name).read_text(), 'my data')
+
+    def test_startup_failure_restores_old_exe_and_runtime(self):
+        launcher._unpack(self.archive(), self.incoming, '1.10.0', lambda text: None)
+        (self.app / launcher.EXE).write_text('old')
+        (self.app / '_internal').mkdir()
+        (self.app / '_internal' / 'lib').write_text('oldlib')
+        with self.assertRaises(OSError):
+            launcher._replace_application(self.app, self.stage, MagicMock(side_effect=OSError('startup')))
+        self.assertEqual((self.app / launcher.EXE).read_text(), 'old')
+        self.assertEqual((self.app / '_internal' / 'lib').read_text(), 'oldlib')
+        self.assertFalse((self.app / 'VERSION').exists())
+
+    def test_locked_file_rolls_back_earlier_changes(self):
+        launcher._unpack(self.archive(), self.incoming, '1.10.0', lambda text: None)
+        (self.app / launcher.EXE).write_text('original')
+        (self.app / '_internal').mkdir()
+        locked = self.app / '_internal' / 'python313.dll'
+        locked.write_text('locked')
+        replace = Path.replace
+
+        def simulate_lock(path, dest):
+            if path == locked:
+                raise PermissionError('in use')
+            return replace(path, dest)
+
+        start = MagicMock()
+        with patch.object(Path, 'replace', simulate_lock), self.assertRaises(PermissionError):
+            launcher._replace_application(self.app, self.stage, start)
+        start.assert_not_called()
+        self.assertEqual(locked.read_text(), 'locked')
+        self.assertEqual((self.app / launcher.EXE).read_text(), 'original')
+        self.assertFalse(any(p.is_file() for p in (self.stage / 'previous').rglob('*')))
+
+    def test_reject_cleanup_outside_staging_directory(self):
+        for path in ['..', 'examples', '_internal', '.opa-update-../data', str(self.app)]:
+            with self.assertRaises(launcher.UpdateError):
+                launcher._stage_path(self.app, path)
+
+
 if __name__ == '__main__':
     unittest.main()
